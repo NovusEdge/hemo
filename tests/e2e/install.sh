@@ -92,7 +92,25 @@ path_edit_once() {
     ! grep -q "$work/r9" "$HOME/$rc_file" || fail "--no-modify-path edited the file"
 }
 
+# Every case shares one $HOME, so the startup file is searched for this case's own roots.
+no_terminal_no_plain() {
+    local root answer
+    for answer in ask yes; do
+        root="$work/nt-$answer"
+        local args=(--skip-checks --version 0.0.99 --root "$root"
+            --archive "$work/blood-0.0.99-$host.tar.gz" --checksums "$work/sums-0.0.99")
+        [ "$answer" = ask ] || args+=(-y)
+        "$bin" "${args[@]}" </dev/null >"$work/out-$answer" 2>"$work/err-$answer" ||
+            fail "$answer: install without a terminal failed: $(cat "$work/err-$answer")"
+        grep -qF "$root/bin" "$work/out-$answer" || fail "$answer: no plain lines: $(cat "$work/out-$answer")"
+        ! grep -q "$(printf '\033')" "$work/out-$answer" || fail "$answer: escape bytes without a terminal"
+        [ -x "$root/bin/hemo" ] || fail "$answer: no hemo in $root/bin"
+    done
+    ! grep -qF "$work/nt-ask/bin" "$HOME/$rc_file" 2>/dev/null || fail "edited $rc_file without being asked to"
+    grep -qF "$work/nt-yes/bin" "$HOME/$rc_file" || fail "-y did not edit $rc_file"
+}
+
 for t in rerun_moves_default leftover_lock_file lock_directory_blocks two_at_once leftover_scratch_is_ignored \
-    closed_stdout unwritable_root awkward_home path_edit_once; do
+    closed_stdout unwritable_root awkward_home path_edit_once no_terminal_no_plain; do
     "$t"; echo "ok: $t"
 done
