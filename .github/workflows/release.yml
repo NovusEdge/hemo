@@ -52,6 +52,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Check that HEMO_REPO names this repository
+        run: |
+          repo=$(sed -n 's/^pub const HEMO_REPO: str = "\(.*\)"$/\1/p' src/project.blood)
+          if [ "$repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "HEMO_REPO in src/project.blood is '$repo', but this is $GITHUB_REPOSITORY: hemo self update would look in the wrong place" >&2
+            exit 1
+          fi
       - name: Check that the tag matches INSTALLER_VERSION and package.blood
         run: |
           version=$(sed -n 's/^pub const INSTALLER_VERSION: str = "\(.*\)"$/\1/p' src/project.blood)
@@ -75,6 +82,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tools/stamp-shim.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" build/dist build/dist/install.sh
+          (cd build/dist && sha256sum hemo-*.tar.gz > SHA256SUMS.txt)
+          [ "$(wc -l < build/dist/SHA256SUMS.txt)" -eq 3 ]
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" build/dist/install.sh build/dist/hemo-*.tar.gz
+          gh release upload "$GITHUB_REF_NAME" build/dist/install.sh build/dist/SHA256SUMS.txt build/dist/hemo-*.tar.gz
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
