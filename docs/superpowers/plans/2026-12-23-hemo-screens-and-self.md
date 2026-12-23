@@ -60,7 +60,10 @@ timeout 540 tools/blood.sh lint > build/lint.txt 2>&1; echo "lint exit $?"; grep
 timeout 590 tools/blood.sh test
 timeout 590 tools/blood.sh build installer.main -o build/hemo
 timeout 590 tests/upstream/run.sh build/hemo
-timeout 590 tests/e2e/run.sh build/hemo
+timeout 590 tests/e2e/install.sh build/hemo
+timeout 590 tests/e2e/cancel.sh build/hemo
+timeout 590 tests/e2e/display.sh build/hemo
+timeout 590 tests/e2e/self.sh build/hemo      # from wave 4 on, when Task 12 has created it
 sh tests/shim_test.sh
 BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/blood-installer/spike/q7/sysroot tools/release-build.sh
 ```
@@ -72,7 +75,7 @@ BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/blood-installer
 | `test` | `failed=0 skipped=0 refused=0`, and `passed` is at least 128 plus the tests added so far |
 | `build` | `ok: built installer.main -> build/hemo` |
 | upstream | last line `ok: 26 of 29 upstream cases` |
-| e2e | exit 0 and one `ok:` line per case |
+| e2e | exit 0 from each script and one `ok:` line per case. Run each script as its own call: `display.sh` alone can need up to 9 minutes after Task 11, so one bound over all of them can end a run in which every case passes. From wave 4 on, `install.sh` prints 10 lines, `cancel.sh` 4, `self.sh` 11, and `display.sh` the count in Task 11's report |
 | shim | exit 0 |
 | release build | exit 0 and an `ls` line for `build/dist/hemo-linux-x86_64.tar.gz` |
 
@@ -124,7 +127,7 @@ Each line is pinned by a test in the task named.
 2. A terminal of 48 to 63 columns: no version number is ever cut into a different one. Task 8.
 3. An offline machine: the summary works at once, Proceed reports curl's own error with exit 1, and nothing is left under the root. Task 11.
 4. A root with a space in its name: the command in the result box can be pasted into a shell. Task 8.
-5. `<root>/bin` that cannot be written, or a `hemo` binary deleted while it runs: the install still succeeds with a warning, and `self update` refuses instead of writing to a wrong place. Tasks 6 and 12.
+5. `<root>/bin` that cannot be written: the install still succeeds with a warning. Task 6. A `hemo` binary deleted while `self update` runs: the update refuses instead of writing to a wrong place. Task 9 tests the refusal, and Task 12 a download that fails after the deletion.
 
 ---
 
@@ -758,7 +761,16 @@ Spec sections: "Screens" (all of it), "Update awareness", "Signals and backgroun
 | V | none or V | any | `V` | same |
 | V | X | any | `installed X → V` | `X → V` |
 
-**Other rows.** `short` equals `value`. Location: `screens_home_form(facts.root, home)`. Make default: `yes` or `no`. Add to PATH: `no` when Make default is no or the answer is no; `already on PATH` when `facts.on_path`; `by hand` for `.PrintOnly`; otherwise `yes (<file>)` with the file in home form. The PATH row is `is_changed` only when the user's own answer is no and the question applies. Marks are `.None` on the summary and while installing.
+**Other rows.** `short` equals `value`. Location: `screens_home_form(facts.root, home)`. Make default: `yes` or `no`. Add to PATH: `no` when Make default is no or the answer is no; `already on PATH` when `facts.on_path`; `by hand` for `.PrintOnly`; otherwise `yes (<file>)` with the file in home form. Marks are `.None` on the summary and while installing.
+
+**`is_changed`,** the `*` of the panel:
+
+| Row | True when |
+|---|---|
+| Version | the version option is not `latest` |
+| Location | `facts.root` differs from the default root of *Start* |
+| Make default | the answer is no |
+| Add to PATH | the user's own answer is no and the question applies, which means that none of the conditions that skip AddPath under *Next and back* holds |
 
 - [ ] **Step 1: Write the failing tests.** Helpers:
 
@@ -808,7 +820,7 @@ priv fn screens_labels(s: Screens) -> Vec<str> { [screens_choice_label(s, c) for
 | `Esc goes back one question and drops only the edit in hand` | change the version, go to the root, type, Esc twice; the version stays, the root text is back |
 | `an archive has no version question` | Customize opens the root question, and Esc there returns to the summary |
 | `the PATH question is skipped when it has no effect` | Make default no; `on_path`; `.PrintOnly`; three cases, each back on the summary |
-| `preset options show as answers` | version 0.0.18, `set_default` false, `.Leave`: rows and `is_changed` |
+| `preset options show as answers` | version 0.0.18, `set_default` false, `.Leave`, nothing installed: Version `0.0.18` changed, Location `~/.blood` not changed, Make default `no` changed, Add to PATH `no` not changed, because the question does not apply. A second state with `.Leave` and `facts.root` `/opt/b`, the rest as in `screens_base`: Version `latest (checking...)` not changed, Location `/opt/b` changed, Make default `yes` not changed, Add to PATH `no` changed |
 | `the list arrives while Type a version is marked` | the mark stays on the last row; choices are `latest`, the versions, `Type a version` |
 | `a typed version is checked` | `1.2` leaves a note and stays; `v0.0.18` moves on and the options say `0.0.18` |
 | `the list is asked for again after a failure` | `.Versions` on the first visit, none on the second while waiting, again after `.None` |
@@ -1021,7 +1033,7 @@ pub fn draw_detail(s: Screen, mut v: tui.View<Msg>) { tui_detail_row(s, mut v) }
 
 **Interfaces:**
 - Consumes: `Options.reinstall`, `InstallPlan.reinstall`, `Event.Resolved`, `DEV_LINK_FAULT_VERSION`.
-- Produces: `Stage` with `replace: bool = false`. No signature changes.
+- Produces: `Stage` with `replace: bool = false`. No public signature changes; the private `install_closing_notes` gains a parameter.
 
 Spec sections: "Update awareness" (Reinstall), "Note for Blood 0.0.19". Report file: `s2-t05-engine.md`.
 
@@ -1075,7 +1087,9 @@ pub struct Stage {
     if !s.replace && is_complete_toolchain(target) && is_from_repo(target, s.repo) { return .AlreadyThere }
 ```
 
-  In `install.blood`: `make_plan` sets `reinstall: options.reinstall`; the skip condition in `install_steps` starts with `!plan.reinstall &&`; the `Stage` literal gets `replace: plan.reinstall`; `install_resolve` emits `.Resolved { version: version.clone() }` just before its `.Done`; `install_closing_notes(plan, version)` gets, right before the `is_on_path` check:
+  In `install.blood`: `make_plan` sets `reinstall: options.reinstall`; the skip condition in `install_steps` starts with `!plan.reinstall &&`; the `Stage` literal gets `replace: plan.reinstall`; `install_resolve` emits `.Resolved { version: version.clone() }` just before its `.Done`.
+
+  `install_closing_notes` takes only `plan: InstallPlan` on `build-v1`. Add a second parameter, `version: str`; its `needs` row stays. It has one call site, the last line of `install_steps`, which becomes `install_closing_notes(plan, version)` with the `version` that `install_resolve` returned there. In its body, right before the `is_on_path` check, add:
 
 ```blood
     if version == DEV_LINK_FAULT_VERSION {
@@ -1247,7 +1261,7 @@ Spec section: the paragraph on `release.yml` in "Structure". Report file: `s2-t0
           fi
 ```
 
-- [ ] **Step 2: The sums file.** In "Publish the release", before `gh release create`:
+- [ ] **Step 2: The sums file.** In "Publish the release", after the `tools/stamp-shim.sh` line and before `gh release create`:
 
 ```yaml
           (cd build/dist && sha256sum hemo-*.tar.gz > SHA256SUMS.txt)
@@ -1294,6 +1308,16 @@ Spec section: "Screens", with "Result box". Report file: `s2-t08-ui-screens.md`.
 | Installing | header, panel 7, nine steps, then the detail row, or the result box when `install.result()` is set and `v.height() >= BOXED_ROWS` |
 
 The list shows 5 rows and scrolls so that the marked one is visible. While `is_typing`, the last row holds the `typed` field without a border. Everything that comes from the user, the disk or the network goes through `text_untrusted` or a text input: root, repository, startup file, versions, notes.
+
+The key hints are dim, start two columns in, and fit in 48 columns:
+
+| Place | Hints |
+|---|---|
+| Summary | `↑↓ choose   Enter confirm   q cancel` |
+| Version | `↑↓ choose   Enter next   Esc back   q cancel` |
+| Version while `is_typing`, Root | `Enter next   Esc back   Ctrl-C cancel` |
+| SetDefault, AddPath | `←→ switch   Enter next   Esc back   q cancel` |
+| Installing | none |
 
 These pieces are *compiled*:
 
@@ -1463,6 +1487,8 @@ test "a newer release replaces the binary and leaves no scratch" {
 | `a bad repository name is refused before curl runs` | repository `a b`; no `log` file from curl | `.Release(.BadRepo { .. })` |
 
   And two without a refusal: `the newest version already installed changes nothing` (tag `v$INSTALLER_VERSION`, notice `hemo 0.1.0 is already the latest version`, no archive URL in curl's log) and `a copy outside a root is refused` (path `$t/hemo`, `.Tool(.NotInstalled { .. })`, no `log` file).
+
+  One more calls `update_swap` directly, because a deletion between the download and the rename cannot be timed from outside: `a binary deleted during the update is not put back`. Setup: `update_fixture(t, "v9.0.0")`, `update_file("$t/fresh", "new")`, then `std.sys.Fs.remove("$t/x/bin/hemo")`. `update_swap("$t/fresh", "$t/x/bin/hemo")` fails with `.Tool(.NotAFile { path })` and that path, `$t/x/bin` is empty, and `$t/fresh` is still there. The fresh file has to exist, since without the check in `update_swap` the rename would then succeed and the test would fail.
 
 - [ ] **Step 2: Run them and see them fail.** `timeout 540 tools/blood.sh test src/self_update_tests.blood`
 - [ ] **Step 3: Implement** (*compiled*).
@@ -1817,7 +1843,7 @@ priv fn session_run_tui(options: Options, move facts: RootFacts, env: HostEnv, c
 }
 ```
 
-  The closure in `tui.run` has to stay a literal in the argument position, and only it may use the two sinks; see "Request channel" in Shared contracts.
+  The closure in `tui.run` has to stay a literal in the argument position, and inside `tui.run` only it uses the two sinks; see "Request channel" in Shared contracts. The one call of `session_forward` before the scope sends the request that `-y` leaves in the state.
 
 - [ ] **Step 4: `main.blood`** (*compiled*). Delete `main_run_tui`, `main_tui_job` and `main_tui_finish`. Keep `main_forward_signal`, `main_wait_signal`, `main_tick` and `main_pause`, which `session.blood` calls. The plain job now does one of two things, so its channel carries `PlainWork`:
 
@@ -1913,7 +1939,7 @@ timeout 590 tools/blood.sh build installer.main -o build/hemo
 timeout 300 tests/e2e/display.sh build/hemo && timeout 300 tests/e2e/cancel.sh build/hemo && timeout 300 tests/e2e/install.sh build/hemo
 ```
 
-  Expected: `lint` exits 0 without a `warning lint[` line although the allow file is gone; 6, 4 and 9 `ok:` lines. The `mono` case needs colour in the coloured run, which now comes from the red header and panel.
+  Expected: `lint` exits 0 without a `warning lint[` line although the allow file is gone; 6, 4 and 9 `ok:` lines. If `lint` names an export without a caller, make it `priv` or delete it in the file that holds it; do not restore the allow file. The `mono` case needs colour in the coloured run, which now comes from the red header and panel.
 
 - [ ] **Step 7: Look at it once.** Run `build/hemo` in tmux at 80x24 with `HOME` set to a directory under `build/`, and with a fake `curl` first on `PATH` that exits 6. Walk through Customize, go back with Esc, and cancel. Put the captured frames in the report.
 
@@ -1931,7 +1957,7 @@ timeout 300 tests/e2e/display.sh build/hemo && timeout 300 tests/e2e/cancel.sh b
 - Consumes: `lib.sh` (`make_release`, `install`, `no_scratch`, `fail`, `$work`, `$host`, `$rc_file`); `build/hemo`.
 - Produces: the terminal cases of the spec's "Testing" section.
 
-Do not change `lib.sh`, `run.sh` or `install.sh`; Task 12 owns the last two. Report file: `s2-t11-display.md`. A failing case that shows a fault in the program is not yours to fix in `src/`: keep the case, record it in the report, and tell the lead.
+Do not change `lib.sh`, `run.sh` or `install.sh`; Task 12 owns the last two. Report file: `s2-t11-display.md`. A failing case that shows a fault in the program is not yours to fix in `src/`: keep the case, record it in the report, and tell the lead. If `enter-all` or `box-22` fails only now and then because the result box is missing, the display loop was stalled for longer than the 200 ms pause in `session_finish` (`src/session.blood`). Report that too; the lead raises the pause.
 
 - [ ] **Step 1: The fixture.** Append after the existing helpers:
 
@@ -2029,7 +2055,7 @@ no_curl() {
 
   `install` takes its root and archive from `lib.sh` and writes the receipt for `anomalyco/blood`, which is what `installed_version` compares.
 
-- [ ] **Step 3: Run it three times.** `timeout 590 tests/e2e/display.sh build/hemo`. Expected: exit 0 and the same `ok:` lines each time, no process left (`pgrep -f "$work"` prints nothing). If the script needs more than 9 minutes, say so in the report.
+- [ ] **Step 3: Run it three times.** `timeout 590 tests/e2e/display.sh build/hemo`. Expected: exit 0 and the same `ok:` lines each time, no process left (`pgrep -f "$work"` prints nothing). If the script needs more than 9 minutes, say so in the report. State the number of `ok:` lines there as well; the lead compares it at the exit checks of waves 4 and 5.
 - [ ] **Step 4: Commit.** `git commit -s -m "Test the summary and customize screens in tmux"`
 
 ### Task 12: `self` end to end
@@ -2104,7 +2130,7 @@ kept() {
 | `own root` | an installed copy in `$root`; run it with `--plain --skip-checks --version 0.0.99 --archive ... --checksums ...` and no `--root` | installed into `$root`; `$HOME/.blood` absent |
 | `usage` | `self`, `self remove`, `self update x`, `--plain self` | exit 1 and the texts from the spec |
 
-- [ ] **Step 3: The case without a terminal,** in `install.sh`, named `no_terminal_no_plain`: run `"$bin" --skip-checks --version 0.0.99 --root "$work/nt" --archive ... --checksums ... </dev/null` without `--plain`, with stdout to a file. Exit 0, plain lines, no escape byte in the file, no PATH line in `$HOME/$rc_file`, `$work/nt/bin/hemo` present. Then the same with `-y` and a fresh root: the PATH line is there.
+- [ ] **Step 3: The case without a terminal,** in `install.sh`, named `no_terminal_no_plain`: run `"$bin" --skip-checks --version 0.0.99 --root "$work/nt" --archive ... --checksums ... </dev/null` without `--plain`, with stdout to a file. Exit 0, plain lines, no escape byte in the file, no line that names `$work/nt/bin` in `$HOME/$rc_file`, `$work/nt/bin/hemo` present. Then the same with `-y` and the fresh root `$work/nt-yes`: `$HOME/$rc_file` has a line that names `$work/nt-yes/bin`. The assertions name the case's own root because all cases of `install.sh` share one `$HOME`, and `path_edit_once` writes a PATH block for another root into that file.
 
 - [ ] **Step 4: Run them three times.** `timeout 590 tests/e2e/self.sh build/hemo && timeout 300 tests/e2e/install.sh build/hemo`. Expected: 11 and 10 `ok:` lines each time.
 - [ ] **Step 5: Commit.** `git commit -s -m "Test self update, self uninstall and installs without a terminal"`

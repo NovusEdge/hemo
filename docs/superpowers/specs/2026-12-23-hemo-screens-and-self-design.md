@@ -1,6 +1,6 @@
 # hemo screens, updates and self commands: design
 
-Date: 2026-12-23. Status: awaiting owner review. No code has been written for it.
+Date: 2026-12-23. Status: approved by the owner on 2026-12-23. Plan: `docs/superpowers/plans/2026-12-23-hemo-screens-and-self.md`.
 
 ## Purpose
 
@@ -336,10 +336,10 @@ Lane B uses `latest_tag` and `download_asset` as they are now, so it does not wa
 
 ## Spikes
 
-Do these before lane A's plan is final.
+The first is open and is checked by CI on macOS. The second is answered.
 
-1. **macOS and `/dev/tty`.** Blood waits for keys on macOS with `poll` and `kqueue`. Neither is known to work on the `/dev/tty` device there, as opposed to the real terminal device. Run the prototype with `</dev/tty` in a pseudo-terminal on the macOS CI runner. If it fails, the shim uses the terminal on stdout as stdin (`<&1`) when stdout is a terminal. The display in `build-v1` has the same exposure.
-2. **Request channel.** Confirm that the closures given to `tui.run` may capture a channel and call `try_send`, which declares no effects. If they may not, a task has to receive requests another way, and `session.blood` changes while `screens.blood` does not.
+1. **macOS and `/dev/tty`.** Open. Blood waits for keys on macOS with `poll` and `kqueue`. Neither is known to work on the `/dev/tty` device there, as opposed to the real terminal device. Run the prototype with `</dev/tty` in a pseudo-terminal on the macOS CI runner. If it fails, the shim uses the terminal on stdout as stdin (`<&1`) when stdout is a terminal. The display in `build-v1` has the same exposure.
+2. **Request channel.** Answered: yes. The key handler given to `tui.run` may capture the sink of a channel and call `try_send`, and a forked task receives the request. The evidence is in `spike/reports/spike-request-channel.md`, and the pattern with its limits is under "Request channel" in the plan.
 
 ## Open questions
 
