@@ -165,7 +165,7 @@ For fish, the block is in `conf.d/blood.fish` under your fish config directory, 
 
 ## Build from source
 
-With Blood 0.0.19 and clang, in a clone of this repository:
+With Blood 0.0.21 and clang, in a clone of this repository:
 
 ```sh
 blood pkg fetch

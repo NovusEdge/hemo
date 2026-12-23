@@ -10,7 +10,7 @@ permissions:
 
 env:
   # Not BLOOD_VERSION: the installer under test reads that one.
-  BLOOD_VERSION_PIN: 0.0.19
+  BLOOD_VERSION_PIN: 0.0.21
 
 jobs:
   network:
