@@ -20,7 +20,6 @@ jobs:
         include:
           - { os: ubuntu-24.04, host: linux-x86_64 }
           - { os: ubuntu-24.04-arm, host: linux-arm64 }
-          - { os: macos-15, host: macos-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -83,7 +82,7 @@ jobs:
         run: |
           tools/stamp-shim.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" build/dist build/dist/install.sh
           (cd build/dist && sha256sum hemo-*.tar.gz > SHA256SUMS.txt)
-          [ "$(wc -l < build/dist/SHA256SUMS.txt)" -eq 3 ]
+          [ "$(wc -l < build/dist/SHA256SUMS.txt)" -eq 2 ]
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" build/dist/install.sh build/dist/SHA256SUMS.txt build/dist/hemo-*.tar.gz
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

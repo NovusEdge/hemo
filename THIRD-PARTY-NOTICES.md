@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 The `hemo` binary links the Blood standard library and packages from
-<https://github.com/anomalyco/blood> (version 0.0.19). Its licence is the first section below. The
+<https://github.com/anomalyco/blood> (version 0.0.21). Its licence is the first section below. The
 sections after it are copied from the notices shipped with that toolchain, limited to the entries
 that cover the standard library and packages this program is built from. The last section applies
 to the Linux archives only.

@@ -42,6 +42,13 @@ stamp() { # stamp DIGEST OUT
 }
 stamp "$sha" "$tmp/good.sh"
 stamp 0000000000000000000000000000000000000000000000000000000000000000 "$tmp/bad.sh"
+# A release without a macOS build, run on a Mac. uname is a function because busybox sh can prefer
+# its own applet over a fake on PATH.
+{
+  echo 'uname() { echo "Darwin arm64"; }'
+  sed 's#@SHA_MACOS_ARM64@##' "$repo/shim/install.sh" > "$tmp/nomac.in"
+  sed -e 's#@REPO@#own/er#' -e 's#@TAG@#v9.9.9#' -e "s#@SHA_[A-Z0-9_]*@#$sha#" "$tmp/nomac.in"
+} > "$tmp/nomac.sh"
 
 run_cases() {
   : > "$tmp/curl.log"
@@ -66,6 +73,12 @@ run_cases() {
   rc=0; err=$(run "$repo/shim/install.sh" </dev/null 2>&1) || rc=$?
   [ "$rc" -eq 1 ] || fail "unstamped shim exit status: $rc"
   printf '%s\n' "$err" | grep -q 'not a released copy' || fail "unstamped shim ran: $err"
+
+  : > "$tmp/curl.log"
+  rc=0; err=$(run "$tmp/nomac.sh" </dev/null 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || fail "macOS without a build: exit status $rc"
+  printf '%s\n' "$err" | grep -q 'no prebuilt hemo for macOS arm64; build from source: https://github.com/own/er#build-from-source' || fail "macOS without a build: $err"
+  [ ! -s "$tmp/curl.log" ] || fail "macOS without a build downloaded"
 
   lines=$(wc -l < "$tmp/good.sh")
   n=1

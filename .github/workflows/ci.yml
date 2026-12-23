@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Not BLOOD_VERSION: the installer under test reads that one.
-  BLOOD_VERSION_PIN: 0.0.19
+  BLOOD_VERSION_PIN: 0.0.21
 
 jobs:
   build:
@@ -21,7 +21,6 @@ jobs:
         include:
           - { os: ubuntu-24.04, host: linux-x86_64 }
           - { os: ubuntu-24.04-arm, host: linux-arm64 }
-          - { os: macos-15, host: macos-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -49,8 +48,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
-      # A dev-profile test binary does not link on 0.0.19 once a test allocates.
-      - run: blood test --release
+      - run: blood test
       - run: tools/release-build.sh
       - run: tests/upstream/run.sh build/pkg/hemo
       - run: tests/e2e/run.sh build/pkg/hemo
