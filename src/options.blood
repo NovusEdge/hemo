@@ -1,0 +1,96 @@
+namespace installer
+
+/// install.sh:30-38, plus the options only this installer has.
+pub const USAGE: str = """
+    usage: blood-install [options]
+      --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or latest)
+      --repo OWNER/REPO  GitHub release repository (default: BLOOD_TOOLCHAIN_REPO, BLOOD_RELEASE_REPO, or anomalyco/blood)
+      --root DIR         Toolchain root directory (default: BLOOD_HOME or $$HOME/.blood; note: `blood` auto-dispatch reads $$HOME/.blood)
+      --archive FILE     Install from a local .tar.gz archive instead of downloading
+      --checksums FILE   Local SHA256SUMS.txt to verify --archive against
+      --no-default       Install into toolchains/v<ver> without updating default/bin symlinks
+      --plain            plain line output even on a terminal
+      --modify-path      edit the shell startup file without asking
+      --no-modify-path   never edit the shell startup file
+      --skip-checks      skip the machine checks
+      --installer-version  print the installer's own version (--version means the Blood version)
+      -h, --help         Show this help
+    """
+
+/// install.sh:279-303. Errors come in argument order, and `-h` wins over anything after it.
+pub fn parse_command_line(args: [str]) -> Command needs { std.sys.Env } fails { InputError } {
+    let options = Options {
+        version: std.sys.Env.var_non_empty("BLOOD_VERSION") ?? "latest",
+        repo: std.sys.Env.var_non_empty("BLOOD_TOOLCHAIN_REPO")
+            ?? (std.sys.Env.var_non_empty("BLOOD_RELEASE_REPO") ?? DEFAULT_REPO.clone()),
+        root: std.sys.Env.var_non_empty("BLOOD_HOME"),
+        local: .None,
+        set_default: true,
+        plain: false,
+        path_choice: .Ask,
+        skip_checks: false,
+    }
+    let archive = ""
+    let checksums = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        let takes_value = arg == "--version" || arg == "--repo" || arg == "--root"
+            || arg == "--archive" || arg == "--checksums"
+        if takes_value {
+            if i + 1 >= args.len() { fail .MissingValue { option: arg } }
+            let value = args[i + 1].clone()
+            if arg == "--version" { options.version = value }
+            else if arg == "--repo" { options.repo = value }
+            // install.sh treats `--root ""` as no root at all, not as BLOOD_HOME.
+            else if arg == "--root" { options.root = if value.is_empty() { .None } else { .Some(value) } }
+            else if arg == "--archive" { archive = value }
+            else { checksums = value }
+            i += 2
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg == "--installer-version" { return .InstallerVersion }
+        if arg == "--no-default" { options.set_default = false }
+        else if arg == "--plain" { options.plain = true }
+        else if arg == "--modify-path" { options.path_choice = .Edit }
+        else if arg == "--no-modify-path" { options.path_choice = .Leave }
+        else if arg == "--skip-checks" { options.skip_checks = true }
+        else { fail .UnknownOption { option: arg } }
+        i += 1
+    }
+    if archive.is_empty() && checksums.is_empty() { return .Install { options } }
+    if archive.is_empty() || checksums.is_empty() { fail .UnpairedArchive }
+    if options.version == "latest" { fail .ArchiveNeedsVersion }
+    options.local = .Some(LocalArchive { archive, checksums })
+    .Install { options }
+}
+
+priv fn options_utf8(raw: std.bytes.Bytes) -> Option<str> {
+    try {
+        .Some(raw.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn options_entry(raw: std.sys.EnvEntryBytes) -> Option<str> {
+    let .Some(name) = options_utf8(raw.key) else { return .None }
+    let .Some(value) = options_utf8(raw.value) else { return .None }
+    .Some("$name=$value")
+}
+
+pub fn host_env() -> HostEnv needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for raw in std.sys.Env.vars_bytes() {
+        if options_entry(raw) is .Some(entry) { entries.push(entry.clone()) }
+    }
+    HostEnv {
+        home: std.sys.Env.var_non_empty("HOME"),
+        path: std.sys.Env.var("PATH") ?? "",
+        shell: std.sys.Env.var("SHELL") ?? "",
+        blood_cc: std.sys.Env.var_non_empty("BLOOD_CC"),
+        xdg_config_home: std.sys.Env.var_non_empty("XDG_CONFIG_HOME"),
+        entries,
+    }
+}

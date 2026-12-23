@@ -1,0 +1,74 @@
+namespace installer
+
+priv fn options_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+priv fn options_of(args: [str]) -> Options needs { std.sys.Env } fails { InputError } {
+    match parse_command_line(args)? {
+        .Install { options } => options,
+        _ => fail .UnknownOption { option: "not an install" },
+    }
+}
+
+priv fn options_error(args: [str]) -> Option<InputError> needs { std.sys.Env } {
+    try {
+        let _ = parse_command_line(args)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "no arguments means the latest release of the default repo" {
+    provide { std.sys.Env.Empty } {
+        let o = options_of([])?
+        assert o.version == "latest" && o.repo == "anomalyco/blood"
+        assert o.root is .None && o.local is .None
+        assert o.set_default && !o.plain && !o.skip_checks && o.path_choice == PathChoice.Ask
+    }
+}
+
+test "an option beats the environment and an empty variable counts as unset" {
+    let map = options_env([("BLOOD_VERSION", "0.0.7"), ("BLOOD_TOOLCHAIN_REPO", ""), ("BLOOD_RELEASE_REPO", "a/b"), ("BLOOD_HOME", "/opt/blood")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        let from_env = options_of([])?
+        assert from_env.version == "0.0.7" && from_env.repo == "a/b"
+        assert from_env.root is .Some(r) && r == "/opt/blood"
+        let given = options_of(["--version", "0.0.9", "--repo", "c/d", "--root", "/r"])?
+        assert given.version == "0.0.9" && given.repo == "c/d"
+        assert given.root is .Some(r) && r == "/r"
+    }
+}
+
+test "an archive needs its checksums and an exact version" {
+    provide { std.sys.Env.Empty } {
+        assert options_error(["--archive", "a"]) is .Some(.UnpairedArchive)
+        assert options_error(["--checksums", "s"]) is .Some(.UnpairedArchive)
+        assert options_error(["--archive", "a", "--checksums", "s"]) is .Some(.ArchiveNeedsVersion)
+        assert options_of(["--archive", "a", "--checksums", "s", "--version", "0.0.9"])?.local is .Some(_)
+    }
+}
+
+test "a missing value and an unknown option are named" {
+    provide { std.sys.Env.Empty } {
+        assert options_error(["--root"]) is .Some(.MissingValue { option }) && option == "--root"
+        assert options_error(["--native"]) is .Some(.UnknownOption { option }) && option == "--native"
+        assert options_error(["extra"]) is .Some(.UnknownOption { option }) && option == "extra"
+    }
+}
+
+test "help and the installer's own version win over what follows them" {
+    provide { std.sys.Env.Empty } {
+        assert parse_command_line(["--help", "--bogus"])? is .Help
+        assert parse_command_line(["--installer-version"])? is .InstallerVersion
+    }
+}
+
+test "a variable that is not UTF-8 is left out of the child environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOOD", "1")
+        std.sys.Env.Test.set_bytes("BAD", b"\xff\xfe")?
+        let entries = host_env().entries
+        assert entries.contains("GOOD=1")
+        for e in entries { assert !e.starts_with("BAD") }
+    }
+}
