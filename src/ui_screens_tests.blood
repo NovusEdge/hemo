@@ -1,0 +1,221 @@
+namespace installer
+
+priv fn screen_app_text(mut s: Screens, install: Screen, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    app.draw({ mut v => draw_screens(mut s, install, mut v) })
+    app.text()
+}
+
+priv fn screen_text(mut s: Screens, cols: u16 = 80, rows: u16 = 22) -> str {
+    screen_app_text(mut s, Screen.new(), cols, rows)
+}
+
+/// An installed, current toolchain gives the summary its longest menu.
+priv fn screen_current() -> Screens {
+    let s = screens_at("0.0.20")
+    screens_latest(mut s, .Some("0.0.20"))
+    s
+}
+
+/// A screen whose install has settled with success.
+priv fn screen_settled(skipped_publish: bool = false) -> Screen {
+    let install = Screen.new()
+    let events: Vec<Event> = [.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Done { step: .Resolve }]
+    if skipped_publish {
+        events.push(.Skipped { step: .Publish, reason: "already installed" })
+    } else {
+        events.push(.Done { step: .Publish })
+    }
+    for event in move events { let _ = update(mut install, .Report { event }) }
+    let _ = update(mut install, .Settled { code: 0 })
+    install
+}
+
+priv fn screen_installing_text(skipped_publish: bool, rows: u16) -> str {
+    let s = screens_at()
+    screens_start_install(mut s)
+    screen_app_text(mut s, screen_settled(skipped_publish), 80, rows)
+}
+
+test "every place fits in 20 rows at 80 and at 50 columns" {
+    let places: Vec<(Place, str)> = [
+        (.Summary, "↑↓ choose   Enter confirm   q cancel"),
+        (.Version, "↑↓ choose   Enter next   Esc back   q cancel"),
+        (.Root, "Enter next   Esc back   Ctrl-C cancel"),
+        (.SetDefault, "←→ switch   Enter next   Esc back   q cancel"),
+        (.AddPath, "←→ switch   Enter next   Esc back   q cancel"),
+        (.Installing, "Add to PATH"),
+    ]
+    let widths: Vec<u16> = [80, 50]
+    for cols in widths {
+        for (place, last) in places {
+            let s = screen_current()
+            s.place = place
+            let text = screen_text(mut s, cols, 20)
+            assert text.contains(last)
+            for label in ["Version", "Location", "Make default", "Add to PATH"] { assert text.contains(label) }
+        }
+    }
+}
+
+test "the summary lists the menu with the first choice marked" {
+    let s = screen_current()
+    let text = screen_text(mut s, 80, 20)
+    assert text.contains("❯ 1) Nothing to do, exit") && text.contains("4) Reinstall 0.0.20")
+}
+
+test "each question has its number and title, and the PATH one names the file" {
+    let s = screens_at()
+    s.place = .Version
+    assert screen_text(mut s).contains("1 of 4  Which version?")
+    s.place = .Root
+    assert screen_text(mut s).contains("2 of 4  Where should it go?")
+    s.place = .SetDefault
+    assert screen_text(mut s).contains("3 of 4  Make it the default toolchain?")
+    s.place = .AddPath
+    let text = screen_text(mut s)
+    assert text.contains("4 of 4  Add blood to your PATH?") && text.contains("line to ~/.zshrc")
+}
+
+test "a typed version is drawn in the last row of the list" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_press(mut s, terminal.KEY_DOWN)
+    screens_enter(mut s)
+    screens_type(mut s, "0.0.17")
+    let text = screen_text(mut s, 80, 20)
+    assert text.contains("❯ 0.0.17") && !text.contains("Type a version")
+    assert text.contains("Enter next   Esc back   Ctrl-C cancel")
+}
+
+test "the banner gives way to the header below 54 columns" {
+    let s = screens_at()
+    let wide = screen_text(mut s, 54, 20)
+    assert wide.contains("█▀▙") && wide.contains("unofficial installer")
+    let narrow = screen_text(mut s, 53, 20)
+    assert !narrow.contains("█▀▙") && narrow.contains("unofficial installer")
+    assert screen_text(mut s, 48, 20).contains("unofficial installer")
+}
+
+priv fn screen_assert_whole_versions(text: str) {
+    let parts = text.split("0.0.")
+    for i in 1..parts.len() {
+        assert parts[i].starts_with("19") || parts[i].starts_with("20") || parts[i].starts_with("21")
+    }
+}
+
+priv fn screen_assert_versions_at_every_width(chosen: str, installed: str, latest: Option<str>, waiting: bool) {
+    for repo in ["anomalyco/blood", "someone/blood-fork"] {
+        let options = screens_base()
+        options.version = chosen.clone()
+        options.repo = repo.clone()
+        let s = Screens.new(options, screens_facts(installed), "/home/u")
+        if !waiting { screens_latest(mut s, latest.clone()) }
+        let width: u16 = 48
+        while width <= 80 {
+            screen_assert_whole_versions(screen_text(mut s, width, 20))
+            width += 1
+        }
+    }
+}
+
+test "no version is ever cut into another one" {
+    screen_assert_versions_at_every_width("latest", "", .Some("0.0.20"), false)
+    screen_assert_versions_at_every_width("latest", "0.0.19", .None, true)
+    screen_assert_versions_at_every_width("latest", "0.0.19", .Some("0.0.20"), false)
+    screen_assert_versions_at_every_width("latest", "0.0.19", .None, false)
+    screen_assert_versions_at_every_width("latest", "0.0.20", .Some("0.0.20"), false)
+    screen_assert_versions_at_every_width("latest", "0.0.21", .Some("0.0.20"), false)
+    screen_assert_versions_at_every_width("0.0.21", "", .Some("0.0.20"), false)
+    screen_assert_versions_at_every_width("0.0.21", "0.0.19", .None, false)
+}
+
+priv fn screen_assert_no_controls(text: str) {
+    for i in 0..text.len() { assert text.byte(i) != 27 && text.byte(i) != 7 }
+}
+
+test "control sequences in a root and a repository are not drawn" {
+    let options = screens_base()
+    options.repo = "o/r\u{1b}]0;t\u{7}"
+    let facts = screens_facts()
+    facts.root = "/r\u{1b}[31mx"
+    facts.startup = .Append { file: "/r\u{1b}[31mx/rc", line: "x" }
+    let s = Screens.new(options, move facts, "/home/u")
+    screen_assert_no_controls(screen_text(mut s))
+    s.place = .Root
+    let shown = s.facts.root.clone()
+    s.root.set_text(move shown)
+    s.note = "bad \u{1b}[31m root"
+    screen_assert_no_controls(screen_text(mut s))
+    s.place = .AddPath
+    screen_assert_no_controls(screen_text(mut s))
+}
+
+test "a long root is shortened in the middle" {
+    let facts = screens_facts()
+    facts.root = "/first-end/a-directory-name-that-goes-on/a-directory-name-that-goes-on/a-directory-name-that-goes-on/and-on/last-end"
+    let s = Screens.new(screens_base(), move facts, "/home/u")
+    let text = screen_text(mut s)
+    assert text.contains("/first-end") && text.contains("last-end")
+}
+
+test "the marked row stays visible in a long list" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_versions(mut s, .Some([ "0.1.${20 - i}" for i in 0u64..20 ]))
+    for mark in [0u64, 10, 21] {
+        s.selected = mark
+        let choices = screens_version_choices(s)
+        let marked = choices[mark].clone()
+        assert screen_text(mut s, 80, 20).contains("❯ $marked")
+    }
+}
+
+test "a refusal is shown under its question" {
+    let s = screens_at()
+    s.place = .Root
+    s.note = "only ~/ is understood here"
+    assert screen_text(mut s).contains("only ~/ is understood here")
+}
+
+test "the result box needs 22 rows" {
+    let boxed = screen_installing_text(false, 22)
+    assert boxed.contains("✓ Installed blood 0.0.20") && boxed.contains("~/.blood/toolchains/v0.0.20")
+    assert boxed.contains("Next") && boxed.contains("✓ Publish")
+    let short = screen_installing_text(false, 20)
+    // The panel has a Location row of its own, so the box's is told apart by its path.
+    assert !short.contains("Installed blood") && !short.contains("toolchains/") && !short.contains("Next")
+    assert short.contains("✓ Publish")
+}
+
+test "a repeat says the version was already installed" {
+    assert screen_installing_text(true, 22).contains("✓ blood 0.0.20 was already installed")
+}
+
+priv fn screen_next(root: str, set_default: bool, on_path: bool, added_path: bool) -> str {
+    let options = screens_base()
+    options.set_default = set_default
+    let facts = screens_facts("", on_path)
+    facts.root = root.clone()
+    let result = InstallResult { version: "0.0.20", took_ms: 8800, was_present: false, added_path }
+    screen_next_command(options, facts, result, "/home/u")
+}
+
+test "the next command can be pasted" {
+    let root = "/home/u/.blood"
+    assert screen_next(root, false, true, true) == "~/.blood/toolchains/v0.0.20/blood --version"
+    assert screen_next(root, true, true, true) == "blood --version"
+    assert screen_next(root, true, false, true) == "source ~/.zshrc && blood --version"
+    assert screen_next(root, true, false, false) == "~/.blood/bin/blood --version"
+    assert screen_next("/opt/my blood", true, false, false) == "'/opt/my blood/bin/blood' --version"
+    assert screen_next("/home/u/my blood", true, false, false) == "'/home/u/my blood/bin/blood' --version"
+}
+
+test "without colour the frame has no colour codes" {
+    let s = screens_at()
+    let app = tui.TestApp.new_mono<Msg>(80, 22)
+    let install = Screen.new()
+    app.draw({ mut v => draw_screens(mut s, install, mut v) })
+    assert app.text().contains("█▀▙")
+    assert !app.ansi_str().contains("38;")
+}
