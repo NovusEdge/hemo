@@ -1,6 +1,6 @@
 # Blood v0.0.19 installer spike
 
-All paths are relative to `/home/novusedge/Projects/blood-installer/spike/`.
+All paths are relative to `/home/novusedge/Projects/hemo/spike/`.
 Every `blood` command ran through `lim.sh` (3 GB cap, `BLOOD_JOBS=2`, prints wall time and cgroup peak). Nothing hit the cap; the highest peak was 1168 MiB (first musl build of a hello world).
 
 **Read Q7 first:** on Arch, `--target x86_64-unknown-linux-musl` silently produces a static glibc binary unless `BLOOD_MUSL_SYSROOT` is set.

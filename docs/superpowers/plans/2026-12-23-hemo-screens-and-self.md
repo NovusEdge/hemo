@@ -45,7 +45,7 @@ Tasks in one wave touch disjoint files and can run at the same time. Nothing in 
 
 ### How the lead runs a wave
 
-1. Per task: `git -C /home/novusedge/Projects/blood-installer worktree add .worktrees/s2-tNN -b s2-tNN build-v1`, with the task number as `NN`. Each task needs its own worktree, because a syntax error in any file of the package fails every `blood` command in that tree.
+1. Per task: `git -C /home/novusedge/Projects/hemo worktree add .worktrees/s2-tNN -b s2-tNN build-v1`, with the task number as `NN`. Each task needs its own worktree, because a syntax error in any file of the package fails every `blood` command in that tree.
 2. Dispatch a Sonnet implementer with the whole "Implementer brief" section, the "Shared contracts" section, the "Global Constraints" section and the one task.
 3. At wave exit, cherry-pick each task's commit onto `build-v1`, run the exit check, then `git worktree remove .worktrees/s2-tNN` and `git branch -D s2-tNN`. Each worktree holds a `.blood/` store of about 110 MB.
 
@@ -54,7 +54,7 @@ Tasks in one wave touch disjoint files and can run at the same time. Nothing in 
 ### Full exit check
 
 ```sh
-cd /home/novusedge/Projects/blood-installer
+cd /home/novusedge/Projects/hemo
 timeout 540 tools/blood.sh check
 timeout 540 tools/blood.sh lint > build/lint.txt 2>&1; echo "lint exit $?"; grep -c 'warning lint\[' build/lint.txt
 timeout 590 tools/blood.sh test
@@ -65,7 +65,7 @@ timeout 590 tests/e2e/cancel.sh build/hemo
 timeout 590 tests/e2e/display.sh build/hemo
 timeout 590 tests/e2e/self.sh build/hemo      # from wave 4 on, when Task 12 has created it
 sh tests/shim_test.sh
-BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/blood-installer/spike/q7/sysroot tools/release-build.sh
+BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/hemo/spike/q7/sysroot tools/release-build.sh
 ```
 
 | Command | Passing |
@@ -141,7 +141,7 @@ You are implementing one task in a small Blood program. You have not used Blood 
 
 **About the code in this plan.** Code marked *compiled* passed `check` on 0.0.19 in a scratch copy of the whole program. Other fragments were written from signatures. When the compiler refuses a line, change its form and keep the signature, the behaviour and the test. Before using a `pkg/tui` call that is not in this plan or in `src/`, find it in `/home/novusedge/Projects/blood-upstream/pkg/tui`. Report a signature that cannot work instead of changing it, since another task relies on it.
 
-**Commands.** Work only in your worktree, `/home/novusedge/Projects/blood-installer/.worktrees/s2-tNN`. The shell's directory resets between calls, so start each command with `cd <worktree> &&` or use absolute paths.
+**Commands.** Work only in your worktree, `/home/novusedge/Projects/hemo/.worktrees/s2-tNN`. The shell's directory resets between calls, so start each command with `cd <worktree> &&` or use absolute paths.
 
 ```sh
 timeout 540 tools/blood.sh test src/<file>_tests.blood      # while iterating: only your tests
@@ -188,7 +188,7 @@ provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } 
 
 These test helpers exist already and can be called from your tests: `fetch_fake_curl(dir, body) -> Vec<str>`, `install_env(home, path)`, `install_fixture(t, version, body)`, `install_options(t, version, local)`, `install_leftovers(root)`, `publish_fill(dir, repo)`, `publish_names(dir)`, `tree_toolchain(dir)`, `options_of(args)`, `options_error(args)`.
 
-**Finish.** Commit once in your worktree with `git commit -s` and the subject the task gives. No co-author or AI attribution lines. Do not push. Then write your findings to the task's report file under `/home/novusedge/Projects/blood-installer/spike/reports/`, before you reply: what you built, test output, every change of form from this plan, and a "Blood issues" heading with a minimal reproduction and exact output for each compiler or library fault you met. File nothing upstream. Reply in at most ten lines.
+**Finish.** Commit once in your worktree with `git commit -s` and the subject the task gives. No co-author or AI attribution lines. Do not push. Then write your findings to the task's report file under `/home/novusedge/Projects/hemo/spike/reports/`, before you reply: what you built, test output, every change of form from this plan, and a "Blood issues" heading with a minimal reproduction and exact output for each compiler or library fault you met. File nothing upstream. Reply in at most ten lines.
 
 Every task has the same rhythm: write the tests, run them and see them fail (`unbound_name` for the function under test), implement, run them and see them pass, `check` and `lint`, commit, report. The steps below name what is particular to the task.
 
@@ -409,7 +409,7 @@ pub fn run_session(options: Options, env: HostEnv, console: Terminal) -> u8 fail
 
 ### Request channel
 
-A spike built and drove this on 0.0.19 (`/home/novusedge/Projects/blood-installer/spike/reports/spike-request-channel.md`, source beside it). The sink is a local beside `scope`, the handler sends on it, and a forked task polls the channel and answers through the TUI's inbox:
+A spike built and drove this on 0.0.19 (`/home/novusedge/Projects/hemo/spike/reports/spike-request-channel.md`, source beside it). The sink is a local beside `scope`, the handler sends on it, and a forked task polls the channel and answers through the TUI's inbox:
 
 ```blood
     let requests = std.sync.Channel.new<Request>(1)
@@ -717,7 +717,7 @@ build/hemo self; build/hemo --help
 - Consumes: `Options`, `RootFacts`, `StartupEdit`, `PathChoice` (`plan.blood`); `check_version`, `is_newer`, `trim_root_tail`, `message`; `tui_is_ctrl_c` is not needed, because the session handles Ctrl-C before it calls `screens_event`.
 - Produces: the `screens.blood` contract.
 
-Spec sections: "Screens" (all of it), "Update awareness", "Signals and background work" (numbered requests). The file has no `needs` anywhere. Report file: `s2-t02-screens.md`. For the feel of the flow, read `on_event`, `on_summary_key` and `next_screen` in `/home/novusedge/Projects/blood-installer/.worktrees/demo/src/demo.blood`; do not copy its structure.
+Spec sections: "Screens" (all of it), "Update awareness", "Signals and background work" (numbered requests). The file has no `needs` anywhere. Report file: `s2-t02-screens.md`. For the feel of the flow, read `on_event`, `on_summary_key` and `next_screen` in `/home/novusedge/Projects/hemo/.worktrees/demo/src/demo.blood`; do not copy its structure.
 
 **Rules, beyond the spec's tables:**
 
@@ -1273,7 +1273,7 @@ Spec section: the paragraph on `release.yml` in "Structure". Report file: `s2-t0
 - [ ] **Step 3: Prove both steps here.** Nothing on this machine runs the workflow, so run the step bodies by hand from the worktree:
 
 ```sh
-cd /home/novusedge/Projects/blood-installer/.worktrees/s2-t07
+cd /home/novusedge/Projects/hemo/.worktrees/s2-t07
 sed -n 's/^pub const HEMO_REPO: str = "\(.*\)"$/\1/p' src/project.blood
 mkdir -p build/dist-check && for h in linux-x86_64 linux-arm64 macos-arm64; do echo "$h" > "build/dist-check/hemo-$h.tar.gz"; done
 (cd build/dist-check && sha256sum hemo-*.tar.gz > SHA256SUMS.txt) && wc -l < build/dist-check/SHA256SUMS.txt && cat build/dist-check/SHA256SUMS.txt
@@ -1295,7 +1295,7 @@ mkdir -p build/dist-check && for h in linux-x86_64 linux-arm64 macos-arm64; do e
 - Consumes: the `screens.blood` contract; `Screen.result`, `draw_steps`, `draw_detail`, `BOXED_ROWS`; `shellrc_word` and `shellrc_shell_name` from `shellrc.blood`; `tui.kit`.
 - Produces: `draw_screens`.
 
-Spec section: "Screens", with "Result box". Report file: `s2-t08-ui-screens.md`. The look is the prototype's mode 4: read `draw_options`, `draw_summary`, `draw_question` and `draw_finished` in `/home/novusedge/Projects/blood-installer/.worktrees/demo/src/demo.blood`, and the first banner in `demo_banners.blood`. Take the look from there and the content from the spec.
+Spec section: "Screens", with "Result box". Report file: `s2-t08-ui-screens.md`. The look is the prototype's mode 4: read `draw_options`, `draw_summary`, `draw_question` and `draw_finished` in `/home/novusedge/Projects/hemo/.worktrees/demo/src/demo.blood`, and the first banner in `demo_banners.blood`. Take the look from there and the content from the spec.
 
 **Layout, top to bottom:**
 
@@ -2178,9 +2178,9 @@ One read of `git diff af41fa5..build-v1` against the spec, the first spec's safe
 
 ### Task 16: Final exit check (lead)
 
-- [ ] `git -C /home/novusedge/Projects/blood-installer status --short` prints nothing, and `test ! -e /home/novusedge/Projects/blood-installer/blood-lint.json` succeeds.
+- [ ] `git -C /home/novusedge/Projects/hemo status --short` prints nothing, and `test ! -e /home/novusedge/Projects/hemo/blood-lint.json` succeeds.
 - [ ] Run the full exit check once with `build/hemo`, then upstream and e2e again with the static binary, `build/pkg/hemo`, which is what a release ships.
-- [ ] `git -C /home/novusedge/Projects/blood-installer log af41fa5..build-v1 --format=%B | grep -ciE 'co-authored|generated with'` prints 0.
+- [ ] `git -C /home/novusedge/Projects/hemo log af41fa5..build-v1 --format=%B | grep -ciE 'co-authored|generated with'` prints 0.
 - [ ] Remove the worktrees and branches of this plan.
 
 ## Release checklist (not part of this plan's work)
