@@ -101,7 +101,7 @@ chmod -R u+w ~/.blood && rm -rf ~/.blood
 ```
 
 Then delete the block that starts with `# blood-install:` from your shell startup file.
-For fish, delete `conf.d/blood.fish`.
+For fish, the block is in `conf.d/blood.fish` under your fish config directory, and you can delete the whole file if the block is all it holds.
 
 ## Build from source
 

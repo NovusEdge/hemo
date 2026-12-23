@@ -143,7 +143,7 @@ The question is asked in plain text before the display starts, when stdin and st
 | bash, Linux | `~/.bashrc` | `export PATH="<root>/bin:$PATH"` |
 | bash, macOS | the first that exists of `~/.bash_profile`, `~/.bash_login`, `~/.profile`; `~/.bash_profile` is created only when none does | same |
 | zsh | `.zshrc` in the directory printed by `zsh -c 'print -r -- ${ZDOTDIR:-$HOME}'` | same |
-| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/blood.fish`, written whole | `fish_add_path -g <root>/bin` |
+| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/blood.fish` | `fish_add_path -g <root>/bin` |
 | other | none | the line is printed |
 
 Rules:
