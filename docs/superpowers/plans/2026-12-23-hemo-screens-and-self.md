@@ -104,7 +104,7 @@ BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/blood-installer
 
 ## Spec clarifications
 
-1. **Request channel.** The spec's second spike is answered, so no task repeats it. `spike/reports/spike-request-channel.md` shows a closure in the argument position of `tui.run` capturing a `Sink` and calling `try_send`. While this plan was written, the session code of Task 10 was also compiled and driven in tmux: a request reached the job and its answer ended the program, and SIGTERM with a hanging curl on the first screen exited 143 with curl gone. If Task 10 meets a refusal all the same, the fallback is a request slot in shared memory, `std.sync.Shared<std.sync.Mutex<Option<Request>>>` held by both the state and the job. The job already polls every 20 ms, so only `session_forward` and `session_next` change.
+1. **Request channel.** The spec's second spike is answered: a `tui.run` key handler can hand a request to a forked task. The pattern and its limits are under "Request channel" in Shared contracts, and no task repeats the spike.
 2. **macOS and `/dev/tty`.** This machine cannot run it. The plan assumes that reading keys from `/dev/tty` works there as on Linux. The check is the `pipe` case of Task 11, which `ci.yml` runs on `macos-15`. If it fails there, the shim passes `<&1` when stdout is a terminal, as the spec says.
 3. **`blood-lint.json`.** A public function that has tests and no production caller is the lint warning `unwired_export`. `screens`, `ui_screens`, `installed` and the version list are in that state until Task 10 calls them. Task 1 adds `{"allow":["unwired_export"]}` for waves 0 to 2 and Task 10 deletes the file, so the rule judges the finished program.
 4. **The resolved version** reaches the display as a new event, `Resolved { version }`. The result box needs it, and the panel uses it when the latest version was not known at Proceed.
@@ -193,7 +193,7 @@ Every task has the same rhythm: write the tests, run them and see them fail (`un
 
 # Shared contracts
 
-Task 1 creates these unless a later task is named. Every task uses them unchanged. All of this section is *compiled*.
+Task 1 creates these unless a later task is named. Every task uses them unchanged. All of this section is *compiled*, the request channel in the spike's own program.
 
 `src/project.blood`, added:
 
@@ -403,6 +403,44 @@ pub fn draw_screens(mut s: Screens, install: Screen, mut v: tui.View<Msg>)
 ```blood
 pub fn run_session(options: Options, env: HostEnv, console: Terminal) -> u8 fails { std.sys.IoError }   // full `needs` row in Task 10
 ```
+
+### Request channel
+
+A spike built and drove this on 0.0.19 (`/home/novusedge/Projects/blood-installer/spike/reports/spike-request-channel.md`, source beside it). The sink is a local beside `scope`, the handler sends on it, and a forked task polls the channel and answers through the TUI's inbox:
+
+```blood
+    let requests = std.sync.Channel.new<Request>(1)
+    let request_sink = requests.sink()
+    scope {
+        let worker = fork { serve(requests, inbox, waker) }
+        status = tui.run(mut rt, mut state, config, wake, inbox, draw, update, { (mut s, ev, _rx) -> tui.Action => on_key(mut s, ev, request_sink) })
+        std.tasks.Task.cancel(move worker)
+    }
+    std.sync.Sink.release(move request_sink)
+```
+
+```blood
+/// Polls, because a task parked in `recv` cannot be cancelled.
+priv fn serve(requests: std.sync.Channel<Request>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    while pause(20) {
+        if requests.try_recv() is .Ok(.Fetch { number }) {
+            if !pause(500) { break }
+            let _ = sink.try_send(.Result { number })
+            let _ = waker.wake()
+        }
+    }
+    std.sync.Sink.release(move sink)
+}
+```
+
+`serve`, `on_key`, `pause` and `.Fetch` are the spike's names. Task 10 has the program's version of each: `session_job` and `session_list_versions` serve, `session_event` and `session_forward` handle a key, and `main_pause` waits.
+
+- The closure is a literal at the `tui.run` call. It cannot be bound with `let`, stored or returned. With parenthesised parameters it needs an explicit return type; `{ mut s, ev, rx => ... }` needs none.
+- Only `on_event` is proven to capture a sink. `draw` and `update` were not tried, so they are plain named functions here and never need one.
+- `screens.blood` never sees a sink. It leaves a request in its state, and `session_forward`, a named function that takes the sinks as parameters, sends it from the closure in `session.blood`.
+- A task polls with `try_recv` and a cancellable pause. It does not park in `recv`.
+- `Task.cancel` only sets a flag, and `scope` waits for the task. Every network call in a task therefore goes through `run_child`, which observes the cancel and kills curl. Otherwise `q` would hang until curl returned. The `quit-hang` cases of Task 11 test this.
 
 ---
 
@@ -1779,7 +1817,7 @@ priv fn session_run_tui(options: Options, move facts: RootFacts, env: HostEnv, c
 }
 ```
 
-  The closure in `tui.run` has to stay a literal in the argument position.
+  The closure in `tui.run` has to stay a literal in the argument position, and only it may use the two sinks; see "Request channel" in Shared contracts.
 
 - [ ] **Step 4: `main.blood`** (*compiled*). Delete `main_run_tui`, `main_tui_job` and `main_tui_finish`. Keep `main_forward_signal`, `main_wait_signal`, `main_tick` and `main_pause`, which `session.blood` calls. The plain job now does one of two things, so its channel carries `PlainWork`:
 
@@ -1911,7 +1949,7 @@ net() {
 #!/bin/sh
 here=$(dirname "$0")
 [ ! -e "$here/offline" ] || { echo "curl: (6) Could not resolve host: github.com" >&2; exit 6; }
-echo $$ > "$here/curl.pid"
+echo $$ >> "$here/curl.pids"
 [ ! -e "$here/hang" ] || exec sleep 60
 out='' url=''
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; -D) shift 2;; https://*) url=$1; shift;; *) shift;; esac; done
@@ -1947,6 +1985,18 @@ RUN
 keys() { tm send-keys "$@"; }
 root_of() { echo "$work/pane-$1/home/.blood"; }
 untouched() { [ -z "$(ls -A "$work/pane-$1/home")" ] || fail "$1: something was written"; }
+# curls N: waits up to 10 seconds until N curls have started.
+curls() {
+    for _ in $(seq 100); do
+        [ ! -e "$dir/net/curl.pids" ] || [ "$(wc -l < "$dir/net/curl.pids")" -lt "$1" ] || return 0
+        sleep 0.1
+    done
+    fail "fewer than $1 curls started"
+}
+no_curl() {
+    local p
+    while read -r p; do ! kill -0 "$p" 2>/dev/null || fail "curl $p is still running"; done < "$dir/net/curl.pids"
+}
 ```
 
   `finished` calls `no_scratch "$dir/r"`, and these cases install under `$dir/home/.blood`, so give `finished` an optional second argument for the root, default `$dir/r`. The capability check of `sgr_colour` keeps working on `raw`.
@@ -1961,7 +2011,9 @@ untouched() { [ -z "$(ls -A "$work/pane-$1/home")" ] || fail "$1: something was 
 | `bad-root` | 2, Enter, C-u, `/`, Enter; wait for `must not be '/'`; C-u, `~/ok`, Enter through to Proceed | installed under `ok` |
 | `paste-root` | on the root question, C-u, then `tm set-buffer` with a path that ends in a newline and `tm paste-buffer -p` | the pane shows the path, still on question 2; Enter goes on |
 | `cancel-menu`, `cancel-q`, `cancel-esc`, `cancel-ctrlc` | 3; q; Esc; C-c | exit 130, `Cancelled. Nothing was changed.`, `untouched` |
-| `sig-INT`, `sig-TERM`, `sig-HUP` on the summary, and again on the version question | touch `hang`; `kill -SIG "$(cat "$dir/pid")"`; for the question, press 2 first and wait for `Which version?` | 130, 143, 129; `kill -0` on `curl.pid` fails; modes restored; `untouched` |
+| `quit-hang-q`, `quit-hang-ctrlc` | touch `hang`; wait for `latest (checking...)` and `curls 1`, so that the latest-version call is running; set `SECONDS=0`; q, or C-c | exit 130 with `SECONDS` at most 3 after `finished 130`; `no_curl`; `Cancelled. Nothing was changed.`; `untouched` |
+| `quit-hang-list` | the same, but press 2 first, wait for `Which version?` and `curls 2`, so that the list call is running too; q | same |
+| `sig-INT`, `sig-TERM`, `sig-HUP` on the summary, and again on the version question | touch `hang`; `curls 1`, or for the question 2, `Which version?` and `curls 2`; `kill -SIG "$(cat "$dir/pid")"` | 130, 143, 129; `no_curl`; modes restored; `untouched` |
 | `sig-one-cpu` | Linux with `taskset` only: `sig-TERM` with prefix `taskset -c 0` | same |
 | `update` | after `net update 0.0.99`, `install 0.0.98 "$(root_of update)"`, then `open` | the menu shows `Update to 0.0.99`; Enter; `default` names v0.0.99 and v0.0.98 is still there |
 | `current` | 0.0.99 preinstalled | `Nothing to do, exit`; Enter; exit 0; `find` of the root with sizes and times is the same before and after |
@@ -2134,4 +2186,4 @@ One read of `git diff af41fa5..build-v1` against the spec, the first spec's safe
 | `release.yml` | 7 |
 | README | 13 |
 | Existing tests that change | 1, 4 |
-| Spikes | answered (clarification 1); macOS in CI (clarification 2) |
+| Spikes | request channel answered ("Request channel" in Shared contracts), its cancel tested in 11; macOS in CI (clarification 2) |
