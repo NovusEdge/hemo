@@ -1,0 +1,90 @@
+namespace installer
+
+priv const VERIFY_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const VERIFY_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn verify_refusal(sums: str) -> Option<VerifyError> {
+    try {
+        let _ = listed_digest(sums, "x.tar.gz")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "both separators, CRLF, a leading ./ and upper case are accepted" {
+    let upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    for sums in ["$VERIFY_A  x.tar.gz\n", "$VERIFY_A *x.tar.gz", "$VERIFY_A  ./x.tar.gz\r\n", "$upper  x.tar.gz\n", "\n$VERIFY_B  other\n$VERIFY_A  x.tar.gz\n"] {
+        assert listed_digest(sums, "x.tar.gz")? is .Some(d) && d == VERIFY_A
+    }
+}
+
+test "a repeated entry is fine and a conflicting one is not" {
+    assert listed_digest("$VERIFY_A  x.tar.gz\n$VERIFY_A  x.tar.gz\n", "x.tar.gz")? is .Some(_)
+    assert verify_refusal("$VERIFY_A  x.tar.gz\n$VERIFY_B  x.tar.gz\n") is .Some(.Conflicting { .. })
+}
+
+test "a malformed line fails even when it is about another file" {
+    assert verify_refusal("abc\n") is .Some(.BadLine)
+    assert verify_refusal("zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other\n") is .Some(.BadDigest)
+    assert verify_refusal("$VERIFY_A\tother\n") is .Some(.BadSeparator)
+    assert listed_digest("$VERIFY_A  other\n", "x.tar.gz")? is .None
+}
+
+test "hashing leaves the descriptor usable for a second read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("abc")?
+        std.sys.write_text(path, "abc")?
+        let fd = open_archive(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sha256_of(fd)? == want && sha256_of(fd)? == want
+    }
+}
+
+test "an archive over 512 MiB is refused without being read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("big")?
+        let sparse = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move sparse)
+        std.sys.Fs.truncate(sparse, MAX_ARCHIVE_BYTES + 1)?
+        let refused = try {
+            let fd = open_archive(path)?
+            std.sys.Fs.close_quiet(move fd)
+            false
+        } catch {
+            e => e is .ArchiveTooLarge { .. },
+        }
+        assert refused
+    }
+}
+
+test "an archive must be a regular file reached without a symlink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.write_text("$t/real", "x")?
+        std.sys.Fs.symlink("$t/real", "$t/link")?
+        for (name, missing) in [("link", false), ("gone", true), (".", false)] {
+            let seen = try {
+                let fd = open_archive("$t/$name")?
+                std.sys.Fs.close_quiet(move fd)
+                "opened"
+            } catch {
+                e => if e is .ArchiveNotFound { .. } {
+                    "missing"
+                } else if e is .ArchiveNotRegular { .. } {
+                    "irregular"
+                } else {
+                    "other"
+                },
+            }
+            assert seen == (if missing { "missing" } else { "irregular" })
+        }
+    }
+}

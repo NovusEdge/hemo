@@ -1,0 +1,118 @@
+namespace installer
+
+/// Three dot-separated numbers without leading zeros (install.sh `is_semver`).
+pub fn is_semver(text: str) -> bool {
+    let segments = text.split(".")
+    if segments.len() != 3 { return false }
+    for segment in segments {
+        if !release_is_number(segment) { return false }
+    }
+    true
+}
+
+priv fn release_is_number(segment: str) -> bool {
+    if segment.is_empty() { return false }
+    if segment.len() > 1 && segment.starts_with("0") { return false }
+    for i in 0..segment.len() {
+        let digit = segment.byte(i)
+        if digit < '0' || digit > '9' { return false }
+    }
+    true
+}
+
+pub fn check_version(text: str) -> str fails { ReleaseError } {
+    let bare: view str = if text.starts_with("v") { text[1..] } else { text }
+    if !is_semver(bare) { fail ReleaseError.BadVersion { version: bare.to_owned() } }
+    bare.to_owned()
+}
+
+/// Compares digit strings, so a segment longer than any integer type still orders.
+pub fn is_newer(a: str, b: str) -> bool {
+    let left = a.split(".")
+    let right = b.split(".")
+    for i in 0..3u64 {
+        if left[i] == right[i] { continue }
+        if left[i].len() != right[i].len() { return left[i].len() > right[i].len() }
+        return left[i] > right[i]
+    }
+    false
+}
+
+/// `owner/name` in the characters GitHub allows; `..` is refused because the value goes into a
+/// URL path (install.sh `is_repo_slug`).
+pub fn check_repo(repo: str) fails { ReleaseError } {
+    let parts = repo.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || repo.contains("..") {
+        fail ReleaseError.BadRepo { repo: repo.clone() }
+    }
+    for i in 0..repo.len() {
+        if !release_is_repo_byte(repo.byte(i)) { fail ReleaseError.BadRepo { repo: repo.clone() } }
+    }
+}
+
+priv fn release_is_repo_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '-' || b == '/'
+}
+
+/// `.None` for `arch` is a machine `std` has no name for.
+pub fn host_for(os: std.os.Os, arch: Option<std.os.CpuArch>) -> Host fails { ReleaseError } {
+    match os {
+        .Linux => if arch is .Some(.X86_64) { return .LinuxX64 } else if arch is .Some(.Aarch64) { return .LinuxArm64 },
+        .MacOs => if arch is .Some(.Aarch64) { return .MacArm64 },
+        _ => {},
+    }
+    fail ReleaseError.UnsupportedHost { platform: release_platform(os, arch) }
+}
+
+/// Spelled as `uname -sm` prints it, which is what install.sh puts in the same message.
+priv fn release_platform(os: std.os.Os, arch: Option<std.os.CpuArch>) -> str {
+    let system = match os {
+        .Linux => "Linux",
+        .MacOs => "Darwin",
+        .Windows => "Windows",
+        .Wasm => "Wasm",
+    }
+    let machine = match arch {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => if os is .MacOs { "arm64" } else { "aarch64" },
+        .None => "unknown",
+    }
+    "$system $machine"
+}
+
+pub fn Host.asset(h: Host) -> str {
+    match h {
+        .LinuxX64 => "linux-x86_64",
+        .LinuxArm64 => "linux-arm64",
+        .MacArm64 => "macos-arm64",
+    }
+}
+
+pub fn archive_name(version: str, host: Host) -> str {
+    "blood-$version-${Host.asset(host)}.tar.gz"
+}
+
+pub fn asset_url(repo: str, version: str, file: str) -> str {
+    "https://github.com/$repo/releases/download/v$version/$file"
+}
+
+/// The tag a `releases/latest` redirect landed on (install.sh `parse_release_tag_url`).
+pub fn tag_from_redirect(url: str) -> Option<str> {
+    let without_query = url.split("?")
+    let without_fragment = without_query[0].split("#")
+    let page: view str = without_fragment[0]
+    if !page.starts_with("https://github.com/") { return .None }
+    // Interpolation copies; `split` on a slice of a view is refused as `view_escapes`.
+    let below_host = "${page[19..]}"
+    let pieces = below_host.split("/releases/tag/")
+    if pieces.len() < 2 { return .None }
+    let tag: view str = pieces[pieces.len() - 1]
+    if tag.is_empty() || tag.contains("/") { return .None }
+    .Some(tag.to_owned())
+}
+
+/// `tag_name` of a releases API reply. A body that is not the expected JSON has no tag.
+pub fn tag_from_api(body: [u8]) -> Option<str> {
+    try { std.json.Cursor.new(body).opt_str("tag_name")? } catch { std.json.Bad { .. } => .None }
+}
