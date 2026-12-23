@@ -1,0 +1,218 @@
+namespace installer
+
+/// Nine step rows and one detail row.
+pub const FRAME_ROWS: u16 = 10
+
+@derive(Copy)
+pub struct Terminal { stdin_tty: bool, stdout_tty: bool, rows: u16 }
+
+priv fn tui_env_value(env: [str], name: str) -> str {
+    let prefix = "$name="
+    for entry in env {
+        if entry.starts_with(prefix) { return entry[prefix.len()..].clone() }
+    }
+    ""
+}
+
+priv fn tui_locale(env: [str]) -> str {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let value = tui_env_value(env, name)
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+/// `env` is `HostEnv.entries`.
+pub fn wants_tui(plain: bool, console: Terminal, env: [str]) -> bool {
+    if plain || !console.stdin_tty || !console.stdout_tty || console.rows < FRAME_ROWS { return false }
+    let term = tui_env_value(env, "TERM")
+    if term.is_empty() || term == "dumb" { return false }
+    let locale = std.text.ascii_lower_str(tui_locale(env))
+    locale.contains("utf-8") || locale.contains("utf8")
+}
+
+pub enum Msg {
+    Report { event: Event }
+    Tick
+    Signal { code: u8 }
+    Finished { code: u8 }
+}
+
+priv enum TuiStep {
+    Waiting
+    Active
+    Done
+    Skipped { reason: str }
+    Failed
+}
+
+pub struct Screen {
+    /// The exit status; `tui.run` returns 0 on every cancel, so it has to be read from here.
+    pub code: u8
+    pub notices: Vec<str>
+    pub warnings: Vec<str>
+    priv steps: Vec<TuiStep>
+    priv received: u64
+    priv total: Option<u64>
+    priv frame: u64
+    /// Why the job is waiting on another installer; empty when it is not.
+    priv detail: str
+}
+
+pub fn Screen.new() -> Screen {
+    let steps: Vec<TuiStep> = []
+    for _ in STEPS { steps.push(.Waiting) }
+    Screen { code: 0, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "" }
+}
+
+priv fn tui_set_step(mut s: Screen, step: Step, move state: TuiStep) {
+    for i in 0..STEPS.len() {
+        if STEPS[i] == step {
+            s.steps[i] = state
+            s.detail = ""
+            return
+        }
+    }
+}
+
+priv fn tui_apply(mut s: Screen, move event: Event) {
+    match event {
+        .Started { step } => {
+            tui_set_step(mut s, step, .Active)
+            s.received = 0
+            s.total = .None
+        }
+        .Progress { received, total } => {
+            s.received = received
+            s.total = total
+            s.detail = ""
+        }
+        .Waiting { reason } => { s.detail = reason.clone() }
+        .Done { step } => tui_set_step(mut s, step, .Done),
+        .Skipped { step, reason } => tui_set_step(mut s, step, .Skipped { reason: reason.clone() }),
+        .Failed { step, .. } => tui_set_step(mut s, step, .Failed),
+        .Warned { message } => s.warnings.push(message.clone()),
+        .Notice { line } => s.notices.push(line.clone()),
+    }
+}
+
+pub fn update(mut s: Screen, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Report { event } => tui_apply(mut s, move event),
+        .Tick => { s.frame += 1 }
+        .Signal { code } => {
+            s.code = code
+            return .Quit
+        }
+        .Finished { code } => {
+            s.code = code
+            return .Quit
+        }
+    }
+    .Redraw
+}
+
+priv fn tui_step_row(s: Screen, i: u64, mut v: tui.View<Msg>) {
+    let label = Step.label(STEPS[i])
+    match s.steps[i] {
+        .Waiting => v.text("  $label"),
+        .Active => {
+            let glyph = tui.kit.spinner_glyph(s.frame, .Braille)
+            v.text("$glyph $label")
+        }
+        .Done => v.text("✓ $label"),
+        .Skipped { reason } => v.text_untrusted("- $label ($reason)"),
+        .Failed => v.text("✗ $label"),
+    }
+}
+
+priv fn tui_mib(bytes: u64) -> u64 { bytes / 1_048_576 }
+
+priv fn tui_download_row(received: u64, total: Option<u64>, mut v: tui.View<Msg>) {
+    let done = tui_mib(received)
+    let .Some(size) = total else {
+        v.text("  $done MiB")
+        return
+    }
+    if size == 0 {
+        v.text("  $done MiB")
+        return
+    }
+    // A server can send more than the length it announced.
+    let permille = (if received < size { received } else { size }) * 1000 / size
+    let percent = permille / 10
+    let full = tui_mib(size)
+    v.row(tui.Box { width: .Fill }) { v =>
+        v.progress(tui.ProgressOptions { permille: permille.to_u16() })
+        v.text(" $done / $full MiB $percent%")
+    }
+}
+
+priv fn tui_is_downloading(s: Screen) -> bool {
+    for i in 0..STEPS.len() {
+        if STEPS[i] == Step.Download { return s.steps[i] is .Active }
+    }
+    false
+}
+
+priv fn tui_detail_row(s: Screen, mut v: tui.View<Msg>) {
+    if !s.detail.is_empty() {
+        v.text_untrusted(s.detail)
+    } else if tui_is_downloading(s) {
+        tui_download_row(s.received, s.total, mut v)
+    } else {
+        v.text("")
+    }
+}
+
+/// `tui.run` may call this several times for one frame, so it leaves `s` unchanged.
+pub fn draw(mut s: Screen, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill }) { v =>
+        for i in 0..STEPS.len() { tui_step_row(s, i, mut v) }
+        tui_detail_row(s, mut v)
+    }
+}
+
+priv fn tui_is_ctrl_c(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let held = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SHIFT)
+        return (held == terminal.MOD_CTRL && (code == 99 || code == 3)) || (held == 0 && code == 3)
+    }
+    false
+}
+
+pub fn on_event(mut s: Screen, ev: terminal.Event, _rx: [u8]) -> tui.Action {
+    if tui_is_ctrl_c(ev) {
+        s.code = 130
+        return .Quit
+    }
+    .None
+}
+
+/// Never blocks for good: a cancelled job may be writing to an inbox nobody reads any more.
+pub fn deliver(sink: std.sync.Sink<Msg>, waker: terminal.Waker, move msg: Msg) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let pending = msg
+    loop {
+        match sink.try_send(move pending) {
+            .Ok(_) => break,
+            .Err(.Closed { .. }) => return,
+            .Err(.Full { item }) => { pending = item },
+        }
+        let cancelled = try { std.tasks.sleep(std.time.millis(20))?; false } catch { std.tasks.Cancelled {} => true }
+        if cancelled { return }
+    }
+    let _ = waker.wake()
+}
+
+pub layer TuiReporter(sink: std.sync.Sink<Msg>, waker: terminal.Waker): Reporter needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    fn emit(move event: Event) {
+        if event is .Progress { .. } {
+            // The next one supersedes it, so a full inbox drops it.
+            let _ = sink.try_send(.Report { event })
+            let _ = waker.wake()
+            return
+        }
+        deliver(sink, waker, .Report { event })
+    }
+}

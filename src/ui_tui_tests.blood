@@ -1,0 +1,58 @@
+namespace installer
+
+priv fn tui_good() -> Terminal { Terminal { stdin_tty: true, stdout_tty: true, rows: 24 } }
+
+test "the display needs a capable UTF-8 terminal with room for the frame" {
+    let env: Vec<str> = ["TERM=xterm-256color", "LANG=en_US.UTF-8"]
+    assert wants_tui(false, tui_good(), env)
+    assert !wants_tui(true, tui_good(), env)
+    assert !wants_tui(false, Terminal { stdin_tty: false, stdout_tty: true, rows: 24 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: false, rows: 24 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 9 }, env)
+    assert !wants_tui(false, tui_good(), ["TERM=dumb", "LANG=en_US.UTF-8"])
+    assert !wants_tui(false, tui_good(), ["LANG=en_US.UTF-8"])
+    assert !wants_tui(false, tui_good(), ["TERM=xterm", "LANG=C"])
+    assert !wants_tui(false, tui_good(), ["TERM=xterm", "LC_ALL=C", "LANG=en_US.UTF-8"])
+    assert wants_tui(false, tui_good(), ["TERM=xterm", "LC_ALL=", "LC_CTYPE=C.utf8"])
+}
+
+priv fn tui_frame(move events: Vec<Event>) -> str {
+    let s = Screen.new()
+    for e in move events { let _ = update(mut s, .Report { event: e }) }
+    let app = tui.TestApp.new<Msg>(80, FRAME_ROWS)
+    app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+test "finished, active and waiting steps each have a mark" {
+    let text = tui_frame([.Started { step: .Resolve }, .Done { step: .Resolve }, .Started { step: .Check }])
+    assert text.contains("✓ Resolve version") && text.contains("⠋ Check machine") && text.contains("  Download")
+}
+
+test "a download shows bytes and a percentage, or only bytes without a length" {
+    let known = tui_frame([.Started { step: .Download }, .Progress { received: 62_914_560, total: .Some(125_829_120) }])
+    assert known.contains("60 / 120 MiB") && known.contains("50%")
+    let unknown = tui_frame([.Started { step: .Download }, .Progress { received: 62_914_560, total: .None }])
+    assert unknown.contains("60 MiB") && !unknown.contains("%")
+}
+
+test "a lock wait, a skipped step and a failure are visible" {
+    let text = tui_frame([.Skipped { step: .Download, reason: "already installed" }, .Started { step: .Publish }, .Waiting { reason: "waiting for another installer" }])
+    assert text.contains("- Download (already installed)") && text.contains("waiting for another installer")
+    assert tui_frame([.Started { step: .Verify }, .Failed { step: .Verify, error: .Cancelled }]).contains("✗ Verify")
+}
+
+test "messages that end the display leave their code behind" {
+    let s = Screen.new()
+    assert update(mut s, .Signal { code: 143 }) is .Quit && s.code == 143
+    let k = Screen.new()
+    let ctrl_c = terminal.Event.Key { code: 99, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut k, ctrl_c, []) is .Quit && k.code == 130
+}
+
+test "notices are kept for after the display closes" {
+    let s = Screen.new()
+    let _ = update(mut s, .Report { event: .Notice { line: "Installed" } })
+    let _ = update(mut s, .Report { event: .Warned { message: "careful" } })
+    assert s.notices == ["Installed"] && s.warnings == ["careful"]
+}
