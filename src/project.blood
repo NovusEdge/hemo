@@ -1,0 +1,9 @@
+namespace installer
+
+pub const INSTALLER_VERSION: str = "0.1.0"
+pub const DEFAULT_REPO: str = "anomalyco/blood"
+
+/// Newest Blood version the glibc and CPU thresholds in `checks.blood` were compared with.
+pub const CHECKED_THROUGH: str = "0.0.19"
+
+pub const MAX_ARCHIVE_BYTES: u64 = 536_870_912

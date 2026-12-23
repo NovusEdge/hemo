@@ -1,0 +1,98 @@
+namespace installer
+
+@derive(Eq, Show, Copy)
+pub enum Host { LinuxX64, LinuxArm64, MacArm64 }
+
+@derive(Eq, Show, Copy)
+pub enum Step { Resolve, Check, Download, Verify, Unpack, Smoke, Publish, SetDefault, Path }
+
+pub const STEPS: [Step; 9] = [.Resolve, .Check, .Download, .Verify, .Unpack, .Smoke, .Publish, .SetDefault, .Path]
+
+pub fn Step.label(s: Step) -> str {
+    match s {
+        .Resolve => "Resolve version",
+        .Check => "Check machine",
+        .Download => "Download",
+        .Verify => "Verify",
+        .Unpack => "Unpack",
+        .Smoke => "Smoke test",
+        .Publish => "Publish",
+        .SetDefault => "Set default",
+        .Path => "PATH",
+    }
+}
+
+pub enum Event {
+    Started { step: Step }
+    Progress { received: u64, total: Option<u64> }
+    Waiting { reason: str }
+    Done { step: Step }
+    Skipped { step: Step, reason: str }
+    Warned { message: str }
+    Notice { line: str }
+    Failed { step: Step, error: Error }
+}
+
+/// What the install job knows about the display. `Progress` may be dropped by a layer; every
+/// other event must arrive.
+pub service Reporter {
+    fn emit(move event: Event);
+}
+
+/// For work done before a display exists.
+pub layer SilentReporter: Reporter {
+    fn emit(move event: Event) { let _ = event }
+}
+
+pub struct LocalArchive { archive: str, checksums: str }
+
+@derive(Eq, Show, Copy)
+pub enum PathChoice { Ask, Edit, Leave }
+
+pub struct Options {
+    version: str
+    repo: str
+    root: Option<str>
+    local: Option<LocalArchive>
+    set_default: bool
+    plain: bool
+    path_choice: PathChoice
+    skip_checks: bool
+}
+
+pub enum Command { Install { options: Options }, Help, InstallerVersion }
+
+/// The environment as data, because a forked task cannot reach `std.sys.Env`.
+pub struct HostEnv {
+    home: Option<str>
+    path: str
+    shell: str
+    blood_cc: Option<str>
+    xdg_config_home: Option<str>
+    /// Every variable that is valid UTF-8, as `NAME=value`.
+    entries: Vec<str>
+}
+
+pub enum StartupEdit {
+    /// Append `line` to `file`, which may not exist yet.
+    Append { file: str, line: str }
+    /// Write `file` whole, holding only `line`.
+    Whole { file: str, line: str }
+    /// No file is edited; the user gets `line`, and `reason` when it is not empty.
+    PrintOnly { line: str, reason: str }
+}
+
+pub struct InstallPlan {
+    /// `latest`, or a valid `X.Y.Z`.
+    version: str
+    repo: str
+    /// As install.sh prints it: normalised, not resolved.
+    root: str
+    host: Host
+    local: Option<LocalArchive>
+    set_default: bool
+    skip_checks: bool
+    startup: StartupEdit
+    edit_startup: bool
+    env: HostEnv
+}

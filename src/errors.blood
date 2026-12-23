@@ -1,0 +1,307 @@
+namespace installer
+
+pub enum InputError {
+    MissingValue { option: str }
+    UnknownOption { option: str }
+    UnpairedArchive
+    ArchiveNeedsVersion
+}
+
+pub enum RootError {
+    HomeUnset
+    HasNewline
+    IsFilesystemRoot
+    IsSymlink { root: str }
+    Unresolvable { root: str }
+    ParentMissing { root: str }
+    SubdirIsSymlink { path: str }
+}
+
+pub enum ReleaseError {
+    BadRepo { repo: str }
+    BadVersion { version: str }
+    UnsupportedHost { platform: str }
+}
+
+pub enum ChildError {
+    NotFound { program: str }
+    TimedOut { program: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum FetchError {
+    CurlMissing
+    LatestUnresolved { repo: str, detail: str }
+    DownloadFailed { file: str, tag: str, repo: str, detail: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum VerifyError {
+    BadLine
+    BadDigest
+    BadSeparator
+    Conflicting { name: str }
+    NoHostArchive { version: str, host: str }
+    Mismatch { name: str, got: str, expected: str }
+    ArchiveNotFound { path: str }
+    SumsNotFound { path: str }
+    ArchiveNotRegular { path: str }
+    ArchiveTooLarge { path: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum TreeError {
+    Io { detail: str }
+}
+
+pub enum LockError {
+    TimedOut { path: str }
+    NotAFile { path: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum CheckError {
+    Unmet { reasons: Vec<str> }
+}
+
+pub enum UnpackError {
+    UnsafeAbsolute
+    UnsafeDrive
+    UnsafeParent
+    UnsafeEntry
+    Damaged { name: str }
+    TooManyEntries { name: str }
+    NoBlood { name: str }
+    Incomplete { name: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum SmokeError {
+    RunFailed { exit: u32, detail: str, suspects: Vec<str> }
+    WrongOutput { line: str }
+    Io { detail: str }
+    Cancelled
+}
+
+pub enum PublishError {
+    Lock { cause: LockError }
+    Io { detail: str }
+}
+
+pub enum DefaultError {
+    SymlinkedDir { path: str }
+    NotASymlink { path: str }
+    Lock { cause: LockError }
+    Io { detail: str }
+}
+
+pub enum ShellrcError {
+    Unwritable { path: str, detail: str }
+    Io { detail: str }
+}
+
+pub enum Error {
+    Input { cause: InputError }
+    Root { cause: RootError }
+    Release { cause: ReleaseError }
+    Fetch { cause: FetchError }
+    Verify { cause: VerifyError }
+    Lock { cause: LockError }
+    Check { cause: CheckError }
+    Unpack { cause: UnpackError }
+    Smoke { cause: SmokeError }
+    Publish { cause: PublishError }
+    Default { cause: DefaultError }
+    Shellrc { cause: ShellrcError }
+    Io { detail: str }
+    Cancelled
+}
+
+pub fn message(e: Error) -> str {
+    match e {
+        .Input(cause) => errors_input_text(cause),
+        .Root(cause) => errors_root_text(cause),
+        .Release(cause) => errors_release_text(cause),
+        .Fetch(cause) => errors_fetch_text(cause),
+        .Verify(cause) => errors_verify_text(cause),
+        .Lock(cause) => errors_lock_text(cause),
+        .Check(cause) => errors_check_text(cause),
+        .Unpack(cause) => errors_unpack_text(cause),
+        .Smoke(cause) => errors_smoke_text(cause),
+        .Publish(cause) => errors_publish_text(cause),
+        .Default(cause) => errors_default_text(cause),
+        .Shellrc(cause) => errors_shellrc_text(cause),
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn is_cancelled(e: Error) -> bool {
+    match e {
+        .Cancelled => true,
+        .Fetch(.Cancelled) | .Verify(.Cancelled) | .Lock(.Cancelled) => true,
+        .Unpack(.Cancelled) | .Smoke(.Cancelled) => true,
+        .Publish(.Lock(.Cancelled)) | .Default(.Lock(.Cancelled)) => true,
+        _ => false,
+    }
+}
+
+pub fn exit_code(e: Error) -> u8 {
+    if is_cancelled(e) { return 130 }
+    1
+}
+
+pub fn io_text(e: std.sys.IoError) -> str {
+    if e.path.is_empty() { return e.kind.message() }
+    "${e.path}: ${e.kind.message()}"
+}
+
+priv fn errors_input_text(e: InputError) -> str {
+    match e {
+        .MissingValue(option) => "$option requires a value",
+        .UnknownOption(option) => "unknown option: $option (run with --help)",
+        .UnpairedArchive => "--archive and --checksums must be passed together",
+        .ArchiveNeedsVersion => "--version X.Y.Z is required when using --archive",
+    }
+}
+
+priv fn errors_root_text(e: RootError) -> str {
+    match e {
+        .HomeUnset => "HOME is unset; pass --root DIR",
+        .HasNewline => "toolchain root must not contain a newline",
+        .IsFilesystemRoot => "toolchain root must not be '/'",
+        .IsSymlink(root) => "toolchain root $root must be a directory, not a symlink",
+        .Unresolvable(root) => "cannot resolve toolchain root: $root",
+        .ParentMissing(root) => "toolchain root parent does not exist: $root",
+        .SubdirIsSymlink(path) => "$path must be a directory, not a symlink",
+    }
+}
+
+priv fn errors_release_text(e: ReleaseError) -> str {
+    match e {
+        .BadRepo(repo) => "invalid repository '$repo': expected owner/repo",
+        .BadVersion(version) => "invalid version '$version': expected X.Y.Z (e.g. 0.1.0)",
+        .UnsupportedHost(platform) => "no prebuilt Blood toolchain for $platform (supported: macOS arm64, Linux x86_64, Linux arm64)",
+    }
+}
+
+priv fn errors_child_text(e: ChildError) -> str {
+    match e {
+        .NotFound(program) => "$program was not found on PATH",
+        .TimedOut(program) => "$program did not finish in time",
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_fetch_text(e: FetchError) -> str {
+    match e {
+        .CurlMissing => "curl was not found on PATH; install curl, or download the release and pass --archive FILE --checksums FILE",
+        .LatestUnresolved { repo, detail } => errors_with_detail("could not resolve latest release version for $repo (pass --version X.Y.Z)", detail),
+        .DownloadFailed { file, tag, repo, detail } => errors_with_detail("could not download $file from release $tag of $repo", detail),
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_with_detail(text: str, detail: str) -> str {
+    if detail.is_empty() { return text.clone() }
+    "$text: $detail"
+}
+
+priv fn errors_verify_text(e: VerifyError) -> str {
+    match e {
+        .BadLine => "malformed SHA256SUMS.txt line",
+        .BadDigest => "malformed SHA256SUMS.txt digest",
+        .BadSeparator => "malformed SHA256SUMS.txt separator",
+        .Conflicting(name) => "conflicting SHA-256 entries for $name in SHA256SUMS.txt",
+        .NoHostArchive { version, host } => "release $version has no $host archive",
+        .Mismatch { name, got, expected } => "SHA-256 mismatch for $name (got $got, expected $expected)",
+        .ArchiveNotFound(path) => "archive not found: $path",
+        .SumsNotFound(path) => "checksums file not found: $path",
+        .ArchiveNotRegular(path) => "archive must be a regular file, not a symlink or device: $path",
+        .ArchiveTooLarge(path) => "archive is larger than 512 MiB: $path",
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_tree_text(e: TreeError) -> str {
+    match e {
+        .Io(detail) => detail.clone(),
+    }
+}
+
+priv fn errors_lock_text(e: LockError) -> str {
+    match e {
+        .TimedOut(path) => "timed out waiting for install lock $path (remove if stale)",
+        .NotAFile(path) => "lock $path is not a regular file",
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_check_text(e: CheckError) -> str {
+    match e {
+        .Unmet(reasons) => "${std.text.join(reasons, "; ")} (--skip-checks installs anyway)",
+    }
+}
+
+priv fn errors_unpack_text(e: UnpackError) -> str {
+    match e {
+        .UnsafeAbsolute => "archive contains unsafe absolute path",
+        .UnsafeDrive => "archive contains unsafe drive-qualified path",
+        .UnsafeParent => "archive contains unsafe parent traversal path",
+        .UnsafeEntry => "archive contains unsafe non-regular entry (only files and directories are permitted)",
+        .Damaged(name) => "failed to unpack archive: $name",
+        .TooManyEntries(name) => "archive $name has more than 100000 entries",
+        .NoBlood(name) => "$name did not unpack a regular blood executable",
+        .Incomplete(name) => "$name did not unpack a complete toolchain (blood + std-store/sysroot.k2)",
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_smoke_text(e: SmokeError) -> str {
+    match e {
+        .RunFailed { exit, detail, suspects } => {
+            let text = "staged blood binary failed to run --version (exit $exit; incompatible CPU/libc or corrupt archive): $detail"
+            if suspects.is_empty() { return text }
+            "$text; likely cause: ${std.text.join(suspects, "; ")}"
+        },
+        .WrongOutput(line) => {
+            let shown: view str = if line.is_empty() { "<empty>" } else { line }
+            "staged blood --version produced unexpected output: $shown"
+        },
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn errors_publish_text(e: PublishError) -> str {
+    match e {
+        .Lock(cause) => errors_lock_text(cause),
+        .Io(detail) => detail.clone(),
+    }
+}
+
+priv fn errors_default_text(e: DefaultError) -> str {
+    match e {
+        .SymlinkedDir(path) => "refusing to write into symlinked directory $path",
+        .NotASymlink(path) => "refusing to overwrite existing non-symlink $path",
+        .Lock(cause) => errors_lock_text(cause),
+        .Io(detail) => detail.clone(),
+    }
+}
+
+priv fn errors_shellrc_text(e: ShellrcError) -> str {
+    match e {
+        .Unwritable { path, detail } => "could not edit $path: $detail",
+        .Io(detail) => detail.clone(),
+    }
+}
