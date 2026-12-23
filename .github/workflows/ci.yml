@@ -45,6 +45,8 @@ jobs:
       - name: Install tmux
         if: runner.os == 'macOS'
         run: brew install tmux
+      # A fresh checkout has no .blood/ store, and check refuses packages without a receipt.
+      - run: blood pkg fetch
       - run: blood check
       - run: blood lint
       # A dev-profile test binary does not link on 0.0.19 once a test allocates.
