@@ -215,8 +215,9 @@ summary; keys 2
 question "Which version?" Enter
 question "Where should it go?" C-u
 keys -l '/'; keys Enter; shows "must not be '/'"
+keys C-u
 # shellcheck disable=SC2088
-keys C-u; keys -l '~/ok'; keys Enter
+keys -l '~/ok'; keys Enter
 accept_rest; keys Enter; finished 0 "$root"
 default_is "$root" 0.0.99
 [ ! -e "$dir/home/.blood" ] || fail "bad-root: the default root was used too"
