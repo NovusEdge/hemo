@@ -53,7 +53,7 @@ Downloads go under the root and not `$TMPDIR`: the archive is 125 MB and `/tmp` 
 
 ### Output and exit codes
 
-Errors go to stderr with the `blood-install: ` prefix and exit 1. SIGINT exits 130 and SIGTERM 143. Notices keep install.sh's wording on stdout (`already installed at`, `Installed blood X to`, `Set default toolchain to`, `already exists and may shadow`). Error messages that exist in install.sh keep its wording.
+Errors go to stderr with the `blood-install: ` prefix and exit 1. SIGINT exits 130, SIGTERM 143 and SIGHUP 129. Notices keep install.sh's wording on stdout (`already installed at`, `Installed blood X to`, `Set default toolchain to`, `already exists and may shadow`). Error messages that exist in install.sh keep its wording.
 
 The run always ends with the PATH line and "open a new terminal, or run: <line>" when `<root>/bin` is not on the current `PATH`.
 
@@ -65,9 +65,22 @@ Plain line output with no escape codes is used when stdin or stdout is not a ter
 
 ### Cancelling
 
-A `std.sys.Signals` watcher for INT, TERM and HUP is raced against the install task; in the TUI, Ctrl-C arrives as a key event and triggers the same cancel. Cancelling aborts a running child, removes the download and staging directories (after `chmod u+w` on their directories, since `std-store/` is read-only), releases locks, and restores the terminal.
+SIGINT, SIGTERM, SIGHUP and a typed Ctrl-C all cancel the install. Cancelling kills a running child, removes the download and staging directories (after `chmod u+w` on their directories, since `std-store/` is read-only), releases locks, restores the terminal, and exits with 128 plus the signal number: 130, 143 or 129.
 
-The spike did not exercise this path. A second spike runs before the implementation plan and must show, in TUI and plain mode: cancel reaching a task blocked in a child wait, in a lock wait and in `Process.run`; `IoChild.abort` killing curl; exit codes 130 and 143; and how the watcher coexists with the exit handlers `pkg/terminal` installs. If the watcher cannot do this, the mechanism in this section is revised before any code is written.
+The mechanism was measured in a second spike (`spike/CANCEL-RESULT.md`), in TUI and plain mode:
+
+1. `main` opens a `std.sys.Signals` watcher for INT, TERM and HUP before anything forks and closes it last. The watcher blocks those signals, which is how it coexists with the exit handlers `pkg/terminal` installs.
+2. The install runs as one forked job inside a `scope` and returns its result through a channel.
+3. In plain mode `main` alternates between a 100 ms signal wait and a non-blocking receive of the result. In the TUI a second forked task opens its own watcher (a fork cannot capture one) and posts a signal message to the inbox, and `on_event` maps the Ctrl-C key event to code 130, since the TUI quits on Ctrl-C by itself and returns 0.
+4. Either way `main` cancels the job, leaving the scope waits for its `defer` blocks, and `main` returns the code.
+
+A cancel only stops code that checks for it, which puts three rules on the job:
+
+- **No `Process.run` or `run_status`, and no blocking file lock.** Both ignored a cancel in the spike; the blocking lock went on to start the next step after the signal. Every child, including the smoke test and the version probes, uses `spawn_io` with a `try_wait` and `wait_within` poll loop. Every lock is a non-blocking poll with a sleep.
+- **Children are spawned in their own process group** and aborted on cancel. Without that, a typed Ctrl-C in plain mode also reaches the child, and in 2 of 30 runs the job read the child's death as an ordinary return and carried on.
+- **A zero-length sleep is a checkpoint.** `wait_within` returns "still running" on a cancelled scope, so the poll loop needs one per iteration, as do the hashing and unpack loops and the gap between steps.
+
+Not measured: a second signal during cleanup, a child orphaned when the installer itself is killed with SIGKILL, and Ctrl-C on non-Latin keyboard layouts.
 
 ### Options
 
@@ -260,9 +273,8 @@ Static musl removes any glibc floor from the installer itself, and `generic` let
 
 ## Build order
 
-1. Cancel spike (see Cancelling), then the implementation plan.
-2. Everything except `--native`, through a tagged release that passes the network test with curl.
-3. `--native`, as its own release. It is the largest optional piece: five more packages, IPv4 only, TLS 1.3 only, no proxy.
+1. Everything except `--native`, through a tagged release that passes the network test with curl.
+2. `--native`, as its own release. It is the largest optional piece: five more packages, IPv4 only, TLS 1.3 only, no proxy.
 
 ## Risks
 
