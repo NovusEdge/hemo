@@ -1,0 +1,249 @@
+namespace installer
+
+pub struct Session { screens: Screens, install: Screen }
+
+priv enum FirstLook {
+    Ready { facts: RootFacts }
+    Refused { error: Error }
+    Stopped { code: u8 }
+}
+
+/// The display-capable path: a first look at the root, then the screens, or with `-y` the install
+/// screen at once. The watcher opens before the first `fork`: pool threads inherit the blocked mask.
+pub fn run_session(options: Options, env: HostEnv, console: Terminal) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    let w = std.sys.Signals.open(signals)?
+    let shown = match session_first_look(options, env, w) {
+        .Ready { facts } => session_run_tui(options, move facts, env, console, w),
+        .Refused { error } => main_shown(.Some(error)),
+        .Stopped { code } => session_cancelled(code),
+    }
+    main_close_watcher(move w)
+    if shown.error is .Some(e) {
+        if !is_cancelled(e) { let _ = main_fail(e) }
+    }
+    shown.code
+}
+
+priv fn session_cancelled(code: u8) -> Shown needs { std.sys.Stdio } {
+    say("Cancelled. Nothing was changed.")
+    Shown { code, error: .None }
+}
+
+/// A forked job, because `make_plan` can start zsh and a signal has to end that too.
+priv fn session_first_look(options: Options, env: HostEnv, w: std.sys.SignalWatcher) -> FirstLook needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let done = std.sync.Channel.new<FirstLook>(1)
+    let sink = done.sink()
+    let look = FirstLook.Stopped { code: 130 }
+    scope {
+        let job = fork { let _ = sink.try_send(session_look(options, env)) }
+        loop {
+            if main_poll_signal(w, 100) is .Some(s) {
+                look = .Stopped { code: main_signal_code(s) }
+                break
+            }
+            if done.try_recv() is .Ok(got) {
+                look = got
+                break
+            }
+        }
+        std.tasks.Task.cancel(move job)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move done)
+    look
+}
+
+priv fn session_look(options: Options, env: HostEnv) -> FirstLook needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    try { .Ready { facts: session_facts(options, env)? } } catch { e => .Refused { error: e } }
+}
+
+/// Asks for the startup file whatever the PATH choice is, since the user can still change it.
+priv fn session_facts(options: Options, env: HostEnv) -> RootFacts needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let asked = Options { set_default: true, path_choice: .Edit, ..options.clone() }
+    let plan = make_plan(asked, env, Asking { is_interactive: true })?
+    RootFacts {
+        installed: installed_version(plan.root, plan.repo),
+        on_path: is_on_path(env.path, install_bin(plan.root)),
+        startup: plan.startup.clone(),
+        root: plan.root.clone(),
+    }
+}
+
+/// Runs in a callback of `tui.run`, which must not wait. A send to a full channel drops the
+/// request; filling one takes eight root checks abandoned with Esc while the job is still busy.
+priv fn session_forward(mut s: Session, jobs: std.sync.Sink<Request>, lists: std.sync.Sink<bool>) {
+    let .Some(request) = screens_take_request(mut s.screens) else { return }
+    if request is .Versions {
+        let _ = lists.try_send(true)
+        return
+    }
+    let _ = jobs.try_send(move request)
+}
+
+priv fn session_event(mut s: Session, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    // Ctrl-C, on every screen.
+    if on_event(mut s.install, ev, rx) is .Quit { return .Quit }
+    screens_event(mut s.screens, ev, rx)
+}
+
+priv fn session_update(mut s: Session, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Latest { version } => screens_latest(mut s.screens, move version),
+        .Versions { found } => screens_versions(mut s.screens, move found),
+        .Inspected { number, facts } => screens_inspected(mut s.screens, number, move facts),
+        .Refused { number, text } => screens_refused(mut s.screens, number, move text),
+        other => {
+            if other is .Report { event: .Resolved { version } } { screens_latest(mut s.screens, .Some(version.clone())) }
+            return update(mut s.install, move other)
+        }
+    }
+    .Redraw
+}
+
+priv fn session_draw(mut s: Session, mut v: tui.View<Msg>) {
+    draw_screens(mut s.screens, s.install, mut v)
+}
+
+/// Root checks until the user proceeds, then the install.
+priv fn session_job(requests: std.sync.Channel<Request>, env: HostEnv, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    defer std.sync.Sink.release(move sink)
+    while session_next(requests) is .Some(request) {
+        match request {
+            .Inspect { number, options } => deliver(sink, waker, session_answer(number, options, env)),
+            .Install { options } => return session_install(options, env, sink, waker),
+            .Versions => (),
+        }
+    }
+    .Some(.Cancelled)
+}
+
+/// The next request, or `.None` once the scope is cancelled. It polls, because a parked `recv`
+/// does not see a cancel.
+priv fn session_next(requests: std.sync.Channel<Request>) -> Option<Request> needs { std.tasks.Tasks } {
+    loop {
+        if requests.try_recv() is .Ok(request) { return .Some(request) }
+        if !main_pause(20) { return .None }
+    }
+}
+
+priv fn session_answer(number: u64, options: Options, env: HostEnv) -> Msg needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    try { .Inspected { number, facts: session_facts(options, env)? } } catch { e => .Refused { number, text: message(e) } }
+}
+
+priv fn session_install(options: Options, env: HostEnv, sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
+    try {
+        let plan = make_plan(options, env, Asking { is_interactive: true })?
+        provide { TuiReporter(sink, waker) } { run_install(plan) }
+    } catch {
+        e => .Some(e),
+    }
+}
+
+/// `.Quit` returns without drawing, so the pause lets the settled frame be painted first.
+priv fn session_finish(code: u8, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    deliver(sink, waker, .Settled { code })
+    if main_pause(200) { deliver(sink, waker, .Finished { code }) }
+    std.sync.Sink.release(move sink)
+}
+
+priv fn session_latest_version(repo: str, env: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    install_check_version(install_latest(repo, env)?)?
+}
+
+priv fn session_ask_latest(repo: str, env: [str], inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
+    let version: Option<str> = .None
+    provide { SilentReporter } { version = (try session_latest_version(repo, env)).ok() }
+    let sink = inbox.sink()
+    deliver(sink, waker, .Latest { version })
+    std.sync.Sink.release(move sink)
+}
+
+priv fn session_list_versions(asked: std.sync.Channel<bool>, repo: str, env: [str], inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    loop {
+        if asked.try_recv() is .Ok(_) {
+            let found: Option<Vec<str>> = .None
+            provide { SilentReporter } { found = (try release_versions(repo, env)).ok() }
+            deliver(sink, waker, .Versions { found })
+        }
+        if !main_pause(20) { break }
+    }
+    std.sync.Sink.release(move sink)
+}
+
+priv fn session_run_tui(options: Options, move facts: RootFacts, env: HostEnv, console: Terminal, w: std.sys.SignalWatcher) -> Shown needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let rows = frame_rows(console)
+    let config = tui.RunConfig { alt_screen: false, inline_rows: rows, mouse: false, title: "hemo" }
+    let rt = tui.Runtime.new<Msg>(console.cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // The stock theme paints a dark block behind everything.
+    let theme = rt.theme()
+    theme.base = tui.Color.default()
+    theme.sunken = tui.Color.default()
+    theme.text = tui.InkPen {}
+    rt.set_theme(theme)
+    let state = Session { screens: Screens.new(options, move facts, env.home ?? ""), install: Screen.new() }
+    if options.assume_yes { screens_start_install(mut state.screens) }
+    // An archive fixes the version, and with -y the Resolve step looks it up.
+    let asks_latest = options.local is .None && !options.assume_yes
+
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel.new<Msg>(256)
+    let requests = std.sync.Channel.new<Request>(8)
+    let lists = std.sync.Channel.new<bool>(8)
+    let done = std.sync.Channel.new<Option<Error>>(1)
+    let request_sink = requests.sink()
+    let list_sink = lists.sink()
+    let done_sink = done.sink()
+    session_forward(mut state, request_sink, list_sink)
+    // The channel itself is not Shareable; a `Waker` is a copy of the handle the tasks need.
+    let waker = wake.waker()
+    let status: i32 = 0
+    scope {
+        let job = fork {
+            let result = session_job(requests, env, inbox, waker)
+            let code: u8 = match result {
+                .Some(e) => exit_code(e),
+                .None => 0,
+            }
+            let _ = done_sink.try_send(move result)
+            session_finish(code, inbox, waker)
+        }
+        let latest = fork { if asks_latest { session_ask_latest(options.repo, env.entries, inbox, waker) } }
+        let versions = fork { session_list_versions(lists, options.repo, env.entries, inbox, waker) }
+        let watcher = fork { main_forward_signal(inbox, waker) }
+        let ticker = fork { main_tick(inbox, waker) }
+        status = tui.run(mut rt, mut state, config, wake, inbox, session_draw, session_update, { mut s, ev, rx =>
+            let action = session_event(mut s, ev, rx)
+            session_forward(mut s, request_sink, list_sink)
+            action
+        })
+        std.tasks.Task.cancel(move job)
+        std.tasks.Task.cancel(move latest)
+        std.tasks.Task.cancel(move versions)
+        std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move ticker)
+    }
+    let shown = Shown { code: state.screens.code ?? state.install.code, error: .None }
+    let was_installing = state.screens.place is .Installing
+    if status != 0 {
+        shown = main_shown(.Some(.Io { detail: "the terminal display failed; use --plain" }))
+    } else if shown.code == 1 {
+        if done.try_recv() is .Ok(result) { shown.error = result }
+    } else if shown.code != 0 && !was_installing {
+        shown = session_cancelled(shown.code)
+    }
+    std.sync.Sink.release(move done_sink)
+    std.sync.Sink.release(move list_sink)
+    std.sync.Sink.release(move request_sink)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move lists)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move inbox)
+    terminal.WakeChannel.close(move wake)
+    for warning in state.install.warnings { warn(warning) }
+    for notice in state.install.notices { say(notice) }
+    main_prefer_signal(move shown, w)
+}

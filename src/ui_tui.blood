@@ -1,8 +1,5 @@
 namespace installer
 
-/// Nine step rows and one detail row.
-pub const FRAME_ROWS: u16 = 10
-
 /// The tallest question needs this many rows, and the version label this many columns.
 pub const SCREEN_ROWS: u16 = 20
 pub const SCREEN_COLS: u16 = 48
@@ -220,14 +217,6 @@ pub fn draw_steps(s: Screen, mut v: tui.View<Msg>) {
 
 /// The row under the steps: a lock wait, or how far the download is.
 pub fn draw_detail(s: Screen, mut v: tui.View<Msg>) { tui_detail_row(s, mut v) }
-
-/// `tui.run` may call this several times for one frame, so it leaves `s` unchanged.
-pub fn draw(mut s: Screen, mut v: tui.View<Msg>) {
-    v.col(tui.Box { width: .Fill }) { v =>
-        draw_steps(s, mut v)
-        draw_detail(s, mut v)
-    }
-}
 
 priv fn tui_is_ctrl_c(ev: terminal.Event) -> bool {
     if ev is terminal.Event.Key { code, mods, kind } {
