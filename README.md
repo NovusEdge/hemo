@@ -5,19 +5,19 @@ An unofficial terminal installer for the [Blood](https://github.com/anomalyco/bl
 ## Install
 
 ```sh
-curl -fsSL https://github.com/OWNER/hemo/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/NovusEdge/hemo/releases/latest/download/install.sh | sh
 ```
 
 With options:
 
 ```sh
-curl -fsSL https://github.com/OWNER/hemo/releases/latest/download/install.sh | sh -s -- --no-modify-path
+curl -fsSL https://github.com/NovusEdge/hemo/releases/latest/download/install.sh | sh -s -- --no-modify-path
 ```
 
 To read the script before running it:
 
 ```sh
-curl -fsSLO https://github.com/OWNER/hemo/releases/latest/download/install.sh
+curl -fsSLO https://github.com/NovusEdge/hemo/releases/latest/download/install.sh
 less install.sh
 sh install.sh
 ```

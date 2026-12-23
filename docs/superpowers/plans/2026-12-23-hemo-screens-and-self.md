@@ -96,7 +96,7 @@ BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/hemo/spike/q7/s
 
 | Question | Ruling |
 |---|---|
-| Repository slug | `HEMO_REPO` stays `OWNER/hemo`. The release job refuses to publish while it does not match the real repository |
+| Repository slug | `HEMO_REPO` is `NovusEdge/hemo`, the public repository. The release job refuses to publish if the two ever differ |
 | Reinstall | a `reinstall` path in `install.blood` and `publish.blood`, as small as is correct, with every existing safety property |
 | `-y` | edits the startup file even without a terminal, unless `--no-modify-path` is given |
 | Plain `[Y/n]` question | stays only on terminals that get no screens |
@@ -203,7 +203,7 @@ Task 1 creates these unless a later task is named. Every task uses them unchange
 ```blood
 /// The repository hemo's own releases come from. The release workflow refuses to publish while
 /// this is not the repository it runs in.
-pub const HEMO_REPO: str = "OWNER/hemo"
+pub const HEMO_REPO: str = "NovusEdge/hemo"
 
 /// Its dev-profile standard library does not link, so `blood run` and `blood test` need --release.
 pub const DEV_LINK_FAULT_VERSION: str = "0.0.19"
@@ -1279,7 +1279,7 @@ mkdir -p build/dist-check && for h in linux-x86_64 linux-arm64 macos-arm64; do e
 (cd build/dist-check && sha256sum hemo-*.tar.gz > SHA256SUMS.txt) && wc -l < build/dist-check/SHA256SUMS.txt && cat build/dist-check/SHA256SUMS.txt
 ```
 
-  Expected: `OWNER/hemo`, then `3`, then three lines with two spaces between digest and name. Run the first check's body once with `GITHUB_REPOSITORY=OWNER/hemo` (exit 0) and once with `GITHUB_REPOSITORY=x/hemo` (exit 1 and the message). `actionlint` and `shellcheck` are not installed here; the `lint` job of `ci.yml` runs them.
+  Expected: `NovusEdge/hemo`, then `3`, then three lines with two spaces between digest and name. Run the first check's body once with `GITHUB_REPOSITORY=NovusEdge/hemo` (exit 0) and once with `GITHUB_REPOSITORY=x/hemo` (exit 1 and the message). `actionlint` and `shellcheck` are not installed here; the `lint` job of `ci.yml` runs them.
 
 - [ ] **Step 4: Commit.** `git commit -s -m "Publish checksums and refuse a release under another repository name"`
 
@@ -2185,7 +2185,7 @@ One read of `git diff af41fa5..build-v1` against the spec, the first spec's safe
 
 ## Release checklist (not part of this plan's work)
 
-- Set `HEMO_REPO` in `src/project.blood` and `OWNER/hemo` in `README.md` to the real repository. The release job refuses to publish until the first is done.
+- `HEMO_REPO` in `src/project.blood` and the URLs in `README.md` name `NovusEdge/hemo`. The release job refuses to publish if the constant does not match the repository.
 - Read the macOS CI job, above all the `pipe` case of `display.sh`. If keys from `/dev/tty` do not arrive there, change the shim to `<&1` as the spec describes, before a release.
 - When Blood 0.0.20 exists: install it, run `blood run` and `blood test` without `--release` on a hello world. If they fail to link, 0.0.20 needs the note too, and `DEV_LINK_FAULT_VERSION` becomes a list.
 - After the second hemo release: run `hemo self update` from the first to the second on each platform. It cannot be tested before two releases exist.

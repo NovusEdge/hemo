@@ -347,7 +347,7 @@ Each has a recommendation, which the text above already follows.
 
 | Question | Recommendation | Cost if wrong |
 |---|---|---|
-| What is the hemo repository slug? It does not exist yet. | Keep `HEMO_REPO = "OWNER/hemo"` until it does | one constant and the README; the release job catches a mismatch |
+| What is the hemo repository slug? | `NovusEdge/hemo`, set in `HEMO_REPO` | one constant and the README; the release job catches a mismatch |
 | May Reinstall change the install engine? Without that it downloads nothing. | Yes, two conditions | drop the choice and the field |
 | Does `-y` edit the startup file, even without a terminal? The summary's default is yes, but today's default without a terminal is no. | Yes, `-y` accepts the summary's defaults | one condition; until then a script using `-y` gets an unwanted PATH line |
 | Does `[Y/n]` stay on a terminal without screens? The design says both "removed on terminals" and "`--plain` behaves as today". | Keep it there, since no summary line replaces it | delete `path_question` and three tests |
