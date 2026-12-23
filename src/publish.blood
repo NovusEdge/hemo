@@ -1,6 +1,13 @@
 namespace installer
 
-pub struct Stage { dir: str, version: str, repo: str, digest: str }
+pub struct Stage {
+    dir: str
+    version: str
+    repo: str
+    digest: str
+    /// Publish over a complete toolchain from the same repository too.
+    replace: bool = false
+}
 
 /// install.sh:476-480. A receipt that came out of the archive must not survive: the next run
 /// trusts both.
@@ -20,7 +27,7 @@ pub fn publish_stage(s: Stage, toolchains: str) -> Published needs { std.sys.Fs,
     let target = "$toolchains/v$version"
     let lock = publish_lock("$toolchains/.install-$version.lock")?
     defer std.sys.Fs.close_quiet(move lock)
-    if is_complete_toolchain(target) && is_from_repo(target, s.repo) { return .AlreadyThere }
+    if !s.replace && is_complete_toolchain(target) && is_from_repo(target, s.repo) { return .AlreadyThere }
     let aside = publish_move_aside(target, toolchains, version)?
     try { std.sys.Fs.rename(s.dir, target)? } catch {
         e => {

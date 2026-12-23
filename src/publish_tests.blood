@@ -87,6 +87,36 @@ test "an incomplete target, one from another repo and a symlink are replaced" {
     }
 }
 
+test "a complete toolchain is replaced only when asked" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/.stage", "o/r")?
+        publish_fill("$t/v0.0.9", "o/r")?
+        std.sys.write_text("$t/v0.0.9/mark", "")?
+        assert publish_stage(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc", replace: true }, t)? is .Installed
+        assert !std.sys.Fs.exists("$t/v0.0.9/mark")? && is_complete_toolchain("$t/v0.0.9")
+        assert publish_names(t)? == [".install-0.0.9.lock", "v0.0.9"]
+        remove_protected_tree("$t/v0.0.9")?
+    }
+}
+
+test "a reinstall that cannot be moved in brings the old toolchain back" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/v0.0.9", "o/r")?
+        std.sys.write_text("$t/v0.0.9/mark", "")?
+        let failure = publish_failure(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc", replace: true }, t)
+        assert failure is .Some(.Io { .. })
+        assert publish_names(t)? == [".install-0.0.9.lock", "v0.0.9"]
+        assert std.sys.Fs.exists("$t/v0.0.9/mark")? && is_complete_toolchain("$t/v0.0.9")
+        remove_protected_tree("$t/v0.0.9")?
+    }
+}
+
 test "the old target comes back when the stage cannot be moved in" {
     provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("publish")?

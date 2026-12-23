@@ -93,6 +93,106 @@ test "every step of an install ends as done or skipped, and so do the steps of a
     }
 }
 
+/// Appends the notices and the step and version events to `log`, in the order they were emitted.
+priv layer InstallTrace(log: str): Reporter needs { std.sys.Fs } {
+    fn emit(move event: Event) {
+        let line = match event {
+            .Started { step } => "started ${Step.label(step)}",
+            .Resolved { version } => "resolved $version",
+            .Done { step } => "done ${Step.label(step)}",
+            .Notice { line } => line.clone(),
+            _ => return,
+        }
+        let _ = try install_record(log, line)
+    }
+}
+
+/// Where `part` first appears in `text`, or the length of `text` when it does not.
+priv fn install_position(text: str, part: str) -> u64 {
+    text.find(part) ?? text.len()
+}
+
+test "a reinstall runs every step again and replaces the directory" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let options = install_options(t, "0.0.99", .Some(install_fixture(t, "0.0.99")?))
+        provide { SilentReporter } {
+            assert run_install(make_plan(options, install_env(t), Asking { is_interactive: false })?) is .None
+        }
+        std.sys.write_text("$t/r/toolchains/v0.0.99/mark", "")?
+        options.reinstall = true
+        let plan = make_plan(options, install_env(t), Asking { is_interactive: false })?
+        provide { InstallRecorder("$t/log") } {
+            assert run_install(plan) is .None
+        }
+        assert !std.sys.Fs.exists("$t/r/toolchains/v0.0.99/mark")?
+        assert std.sys.Fs.read_text("$t/log")?.contains("done Publish\n")
+        assert install_leftovers("$t/r")?.is_empty()
+        remove_protected_tree("$t/r")?
+    }
+}
+
+test "a failed reinstall leaves the working toolchain in place" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let options = install_options(t, "0.0.99", .Some(install_fixture(t, "0.0.99")?))
+        assert run_install(make_plan(options, install_env(t), Asking { is_interactive: false })?) is .None
+        std.sys.write_text("$t/r/toolchains/v0.0.99/mark", "")?
+        options.local = .Some(install_fixture(t, "0.0.99", "exit 3")?)
+        options.reinstall = true
+        let plan = make_plan(options, install_env(t), Asking { is_interactive: false })?
+        assert run_install(plan) is .Some(.Smoke { .. })
+        assert std.sys.Fs.exists("$t/r/toolchains/v0.0.99/mark")?
+        assert std.sys.Fs.read_link("$t/r/default")? == "toolchains/v0.0.99"
+        assert install_leftovers("$t/r")?.is_empty()
+        remove_protected_tree("$t/r")?
+    }
+}
+
+test "only 0.0.19 gets the note about release builds, before the PATH lines" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for version in ["0.0.19", "0.0.99"] {
+            let dir = std.r#test.TempDir.with_prefix("install")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let t = dir.path().clone()
+            let options = install_options(t, version, .Some(install_fixture(t, version)?))
+            let plan = make_plan(options, install_env(t), Asking { is_interactive: false })?
+            provide { InstallTrace("$t/log") } {
+                assert run_install(plan) is .None
+            }
+            let text = std.sys.Fs.read_text("$t/log")?
+            assert text.contains("Add Blood to your PATH:\n")
+            if version == "0.0.19" {
+                let note = "Note: Blood 0.0.19 needs --release for blood run and blood test: its dev-profile standard library does not link.\n"
+                assert text.contains(note)
+                assert install_position(text, note) < install_position(text, "Add Blood to your PATH:\n")
+            } else {
+                assert !text.contains("needs --release")
+            }
+            remove_protected_tree("$t/r")?
+        }
+    }
+}
+
+test "the resolved version is reported before the step is done" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let options = install_options(t, "0.0.99", .Some(install_fixture(t, "0.0.99")?))
+        let plan = make_plan(options, install_env(t), Asking { is_interactive: false })?
+        provide { InstallTrace("$t/log") } {
+            assert run_install(plan) is .None
+        }
+        assert std.sys.Fs.read_text("$t/log")?.starts_with("started Resolve version\nresolved 0.0.99\ndone Resolve version\n")
+        remove_protected_tree("$t/r")?
+    }
+}
+
 test "latest is resolved and downloaded through the curl on the given PATH" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("install")?

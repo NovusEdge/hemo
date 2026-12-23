@@ -29,6 +29,7 @@ pub fn make_plan(options: Options, env: HostEnv, asking: Asking) -> InstallPlan 
         startup,
         edit_startup: options.path_choice == .Edit,
         env: env.clone(),
+        reinstall: options.reinstall,
     }
 }
 
@@ -63,7 +64,7 @@ priv fn install_steps(plan: InstallPlan, mut step: Step) needs { std.sys.Process
     let suspects = install_check(plan, version, mut step)?
     let root = plan.root.clone()
     let target = "$root/toolchains/v$version"
-    if is_complete_toolchain(target) && is_from_repo(target, plan.repo) {
+    if !plan.reinstall && is_complete_toolchain(target) && is_from_repo(target, plan.repo) {
         for s in [Step.Download, .Verify, .Unpack, .Smoke, .Publish] {
             Reporter.emit(.Skipped { step: s, reason: "already installed" })
         }
@@ -79,7 +80,7 @@ priv fn install_steps(plan: InstallPlan, mut step: Step) needs { std.sys.Process
         Reporter.emit(.Skipped { step: .SetDefault, reason: "--no-default" })
         Reporter.emit(.Skipped { step: .Path, reason: "--no-default" })
     }
-    install_closing_notes(plan)
+    install_closing_notes(plan, version)
 }
 
 /// Every step that runs starts here.
@@ -102,6 +103,7 @@ priv fn install_resolve(plan: InstallPlan, mut step: Step) -> str needs { std.sy
     install_begin(mut step, .Resolve)?
     let asked = if plan.version == "latest" { install_latest(plan.repo, plan.env.entries)? } else { plan.version.clone() }
     let version = install_check_version(asked)?
+    Reporter.emit(.Resolved { version: version.clone() })
     Reporter.emit(.Done { step: .Resolve })
     version
 }
@@ -167,7 +169,7 @@ priv fn install_stage(plan: InstallPlan, version: str, digest: str, fd: std.os.F
     Reporter.emit(.Done { step: .Smoke })
 
     install_begin(mut step, .Publish)?
-    let staged = Stage { dir: stage.clone(), version: version.clone(), repo: plan.repo.clone(), digest: digest.clone() }
+    let staged = Stage { dir: stage.clone(), version: version.clone(), repo: plan.repo.clone(), digest: digest.clone(), replace: plan.reinstall }
     let published = install_publish(staged, toolchains)?
     let target = "$toolchains/v$version"
     let line = match published {
@@ -233,13 +235,16 @@ priv fn install_tool(plan: InstallPlan) needs { std.sys.Process, std.sys.Fs, std
 }
 
 /// install.sh:527-540, printed whether or not the steps before changed anything.
-priv fn install_closing_notes(plan: InstallPlan) needs { std.sys.Fs, Reporter } {
+priv fn install_closing_notes(plan: InstallPlan, version: str) needs { std.sys.Fs, Reporter } {
     let root = plan.root.clone()
     for note in shadow_notes(root, plan.env.home, plan.env.path) {
         Reporter.emit(.Notice { line: note.clone() })
     }
     if plan.set_default && plan.env.home is .Some(home) && root != trim_root_tail("$home/.blood") {
         Reporter.emit(.Notice { line: "Note: blood update manages only $$HOME/.blood; rerun this installer to update $root." })
+    }
+    if version == DEV_LINK_FAULT_VERSION {
+        Reporter.emit(.Notice { line: "Note: Blood $version needs --release for blood run and blood test: its dev-profile standard library does not link." })
     }
     if is_on_path(plan.env.path, install_bin(root)) { return }
     let line = match plan.startup {
