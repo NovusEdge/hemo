@@ -1,0 +1,132 @@
+namespace installer
+
+priv fn checks_good() -> MachineFacts {
+    MachineFacts { libc: .Glibc, glibc: .Some("2.39"), cpu_flags: .Some(["fpu", "avx2", "bmi2", "fma"]), compiler: .Some("18.1.3"), macos: .None, has_xcode_tools: false }
+}
+
+priv fn checks_verdict(facts: MachineFacts, host: Host, version: str) -> str {
+    try { std.text.join(judge_machine(facts, host, version)?, "; ") } catch {
+        CheckError.Unmet { reasons } => "fatal: ${std.text.join(reasons, "; ")}",
+    }
+}
+
+test "a machine that meets every requirement has no warnings" {
+    assert checks_verdict(checks_good(), .LinuxX64, "0.0.19") == ""
+}
+
+test "old glibc is fatal for a version the table was checked against and a warning after it" {
+    let facts = checks_good()
+    facts.glibc = .Some("2.26")
+    assert checks_verdict(facts, .LinuxX64, "0.0.19") == "fatal: glibc 2.26 found; Blood 0.0.19 needs 2.27 or newer"
+    assert checks_verdict(facts, .LinuxX64, "0.0.20").starts_with("glibc 2.26 found")
+}
+
+test "glibc 2.27 and 2.28 install with a note about native tests" {
+    let facts = checks_good()
+    facts.glibc = .Some("2.28")
+    assert checks_verdict(facts, .LinuxX64, "0.0.19") == "glibc 2.28 found; native tests that need their own directory fail below 2.29"
+}
+
+test "a missing CPU feature is named" {
+    let facts = checks_good()
+    facts.cpu_flags = .Some(["avx2", "fma"])
+    assert checks_verdict(facts, .LinuxX64, "0.0.19") == "fatal: the CPU lacks bmi2; Blood 0.0.19 needs avx2 bmi2 fma"
+    facts.cpu_flags = .Some(["asimddp"])
+    assert checks_verdict(facts, .LinuxArm64, "0.0.19") == "fatal: the CPU lacks atomics; Blood 0.0.19 needs asimddp atomics"
+}
+
+test "a musl host is fatal for every version" {
+    let facts = checks_good()
+    facts.libc = .Musl
+    facts.glibc = .None
+    assert checks_verdict(facts, .LinuxX64, "9.9.9") == "fatal: this system uses musl; Blood needs glibc 2.27 or newer"
+}
+
+test "what cannot be determined is a warning" {
+    let facts = MachineFacts { libc: .Unknown, glibc: .None, cpu_flags: .None, compiler: .None, macos: .None, has_xcode_tools: false }
+    let seen = checks_verdict(facts, .LinuxX64, "0.0.19")
+    assert !seen.starts_with("fatal") && seen.contains("glibc version") && seen.contains("CPU features") && seen.contains("clang")
+}
+
+test "an old compiler and one whose version is unreadable are told apart" {
+    let facts = checks_good()
+    facts.compiler = .Some("15.0.7")
+    assert checks_verdict(facts, .LinuxX64, "0.0.19") == "clang 15.0.7 found; Blood needs 16 or newer to build programs"
+    facts.compiler = .Some("")
+    assert checks_verdict(facts, .LinuxX64, "0.0.19") == "the clang version could not be determined"
+}
+
+test "macOS problems only warn" {
+    let facts = MachineFacts { libc: .Unknown, glibc: .None, cpu_flags: .None, compiler: .None, macos: .Some("14.6"), has_xcode_tools: false }
+    assert checks_verdict(facts, .MacArm64, "0.0.19") == "macOS 14.6 found; Blood needs 15 or newer; the Xcode command line tools are missing; run xcode-select --install"
+}
+
+test "tool output is read the way each distribution prints it" {
+    assert checks_ldd_version("ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39\nCopyright") is .Some(v) && v == "2.39"
+    assert checks_getconf_version("glibc 2.17\n") is .Some(v) && v == "2.17"
+    assert checks_getconf_version("undefined\n") is .None
+    assert checks_clang_version("Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: x") is .Some(v) && v == "18.1.3"
+    assert checks_clang_version("gcc (GCC) 14.2") is .None
+    let info = "processor\t: 0\nflags\t\t: fpu avx2 bmi2\n\nprocessor\t: 1\nflags\t\t: fpu\n"
+    assert checks_cpu_words(info, "flags") is .Some(w) && w.contains("avx2") && w.len() == 3
+}
+
+priv fn checks_env(dir: str, shell: str, compiler: str, extra: str) -> HostEnv {
+    HostEnv { home: .Some(dir.clone()), path: dir.clone(), shell: shell.clone(), blood_cc: .Some(compiler.clone()), xdg_config_home: .None, entries: ["PATH=$dir:/usr/bin:/bin", "HOME=$dir", extra.clone()] }
+}
+
+priv fn checks_script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    set_path_mode(path, 0o755)?
+}
+
+test "zsh start-up noise is ignored and a hang does not stop the installer" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("checks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let env = checks_env(t, "$t/zsh", "clang", "LANG=C")
+        checks_script("$t/zsh", "echo welcome\necho $t")?
+        assert zsh_dotdir(env) is .Some(d) && d == t
+        // The odd duration lets `pgrep -f` find a child this test failed to kill.
+        checks_script("$t/zsh", "sleep 61.7310")?
+        let started = std.perf.now_ns()
+        assert zsh_dotdir(env) is .None
+        let waited = std.perf.now_ns() - started
+        // The lower bound shows the script ran and was cut off, not that it never started.
+        assert waited > 4_000_000_000 && waited < 8_000_000_000
+    }
+}
+
+test "zsh is asked for ZDOTDIR and falls back to HOME" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("checks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        // A stand-in for zsh's `print -r --`, so the real script runs without any start-up file.
+        checks_script("$t/zsh", "print() { shift 2; echo \"$$1\"; }\neval \"$$2\"")?
+        assert zsh_dotdir(checks_env(t, "$t/zsh", "clang", "LANG=C")) is .Some(home) && home == t
+        std.sys.Fs.make_dir_all("$t/dot")?
+        assert zsh_dotdir(checks_env(t, "$t/zsh", "clang", "ZDOTDIR=$t/dot")) is .Some(set) && set == "$t/dot"
+        assert zsh_dotdir(checks_env(t, "$t/zsh", "clang", "ZDOTDIR=dot")) is .None
+        assert zsh_dotdir(checks_env(t, "$t/zsh", "clang", "ZDOTDIR=$t/zsh")) is .None
+        assert zsh_dotdir(checks_env(t, "$t/missing", "clang", "LANG=C")) is .None
+    }
+}
+
+test "the probes read this machine and the compiler named by BLOOD_CC" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("checks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        checks_script("$t/cc", "echo 'clang version 17.0.6'")?
+        checks_script("$t/gcc", "echo 'gcc (GCC) 14.2'")?
+        let facts = probe_machine(.LinuxX64, checks_env(t, "sh", "$t/cc", "LANG=C"))
+        assert facts.libc == .Glibc
+        assert facts.glibc is .Some(glibc) && glibc.starts_with("2.")
+        assert facts.cpu_flags is .Some(flags) && !flags.is_empty()
+        assert facts.compiler is .Some(found) && found == "17.0.6"
+        assert probe_machine(.LinuxX64, checks_env(t, "sh", "$t/gcc", "LANG=C")).compiler is .Some(unread) && unread == ""
+        assert probe_machine(.LinuxX64, checks_env(t, "sh", "$t/missing", "LANG=C")).compiler is .None
+    }
+}
