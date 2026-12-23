@@ -1,9 +1,9 @@
 #!/bin/sh
-# Downloads the blood-install binary of one release, checks its digest and runs it.
+# Downloads the hemo binary of one release, checks its digest and runs it.
 # The release job fills in the values between @ signs.
 set -eu
 
-die() { printf 'blood-install: %s\n' "$*" >&2; exit 1; }
+die() { printf 'hemo: %s\n' "$*" >&2; exit 1; }
 
 can_execute_in() {
   probe="$1/probe"
@@ -38,14 +38,14 @@ main() {
   second="${HOME:-/nonexistent}/.cache"
   for base in "$first" "$second"; do
     [ "$base" = "$first" ] || mkdir -p "$base" 2>/dev/null || continue
-    work=$(mktemp -d "$base/blood-install.XXXXXX" 2>/dev/null) || { work=""; continue; }
+    work=$(mktemp -d "$base/hemo.XXXXXX" 2>/dev/null) || { work=""; continue; }
     if can_execute_in "$work"; then break; fi
     rm -rf "$work"
     work=""
   done
   [ -n "$work" ] || die "cannot run programs from $first or $second (mounted noexec?); set TMPDIR to a directory that allows it"
 
-  name="blood-install-$host.tar.gz"
+  name="hemo-$host.tar.gz"
   curl -q --proto '=https' --tlsv1.2 --max-redirs 5 -fsSL --connect-timeout 30 --max-time 600 \
     --retry 3 --retry-delay 2 -o "$work/$name" -- "https://github.com/$repo/releases/download/$tag/$name" ||
     die "could not download $name from release $tag of $repo"
@@ -60,15 +60,15 @@ main() {
   got=${got%% *}
   [ "$got" = "$want" ] || die "SHA-256 mismatch for $name (got $got, expected $want)"
 
-  tar -xzf "$work/$name" -C "$work" blood-install || die "failed to unpack archive: $name"
+  tar -xzf "$work/$name" -C "$work" hemo || die "failed to unpack archive: $name"
 
   # Piped into sh, stdin is this script, so the installer gets the terminal when there is one.
   # Not exec: the EXIT trap has to remove the temp directory.
   rc=0
   if (exec </dev/tty) 2>/dev/null; then
-    "$work/blood-install" "$@" </dev/tty || rc=$?
+    "$work/hemo" "$@" </dev/tty || rc=$?
   else
-    "$work/blood-install" "$@" </dev/null || rc=$?
+    "$work/hemo" "$@" </dev/null || rc=$?
   fi
   exit "$rc"
 }

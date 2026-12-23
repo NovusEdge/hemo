@@ -2,7 +2,7 @@ namespace installer
 
 pub struct Applied { changed: bool, warning: str }
 
-const SHELLRC_MARKER: str = "# blood-install: "
+const SHELLRC_MARKER: str = "# hemo: "
 
 /// The line that puts `bin` on PATH. A directory that is not safe to write to a file comes back
 /// single-quoted, so the printed line can still be pasted.

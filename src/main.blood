@@ -12,7 +12,7 @@ pub fn main() -> u8 {
                 0
             }
             .InstallerVersion => {
-                say("blood-install $INSTALLER_VERSION")
+                say("hemo $INSTALLER_VERSION")
                 0
             }
             .Install { options } => main_install(options),
@@ -26,7 +26,7 @@ priv fn main_fail(e: Error) -> u8 needs { std.sys.Stdio } {
     let text = message(e)
     // Can carry bytes from a GitHub reply or curl's stderr, escape sequences included.
     let shown = terminal.sanitize(text)
-    std.sys.Stdio.eprintln("blood-install: $shown")
+    std.sys.Stdio.eprintln("hemo: $shown")
     exit_code(e)
 }
 
@@ -257,7 +257,7 @@ priv fn main_tick(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { s
 priv fn main_run_tui(move plan: InstallPlan, w: std.sys.SignalWatcher, cols: u16) -> Shown needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
     let handoff = std.sync.Channel.new<InstallPlan>(1)
     main_hand_over(move plan, handoff)
-    let config = tui.RunConfig { alt_screen: false, inline_rows: FRAME_ROWS, mouse: false, title: "blood-install" }
+    let config = tui.RunConfig { alt_screen: false, inline_rows: FRAME_ROWS, mouse: false, title: "hemo" }
     let rt = tui.Runtime.new<Msg>(cols, FRAME_ROWS, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     let inbox = std.sync.Channel.new<Msg>(256)

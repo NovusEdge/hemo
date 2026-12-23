@@ -16,15 +16,15 @@ case "$(uname -sm)" in
 esac
 
 mkdir -p "$tmp/pkg" "$tmp/bin"
-cat > "$tmp/pkg/blood-install" <<'BIN'
+cat > "$tmp/pkg/hemo" <<'BIN'
 #!/bin/sh
 printf 'args:%s\n' "$*"
 printf 'dir:%s\n' "$(dirname -- "$0")"
 [ "${1:-}" = "--boom" ] && exit 143
 exit 0
 BIN
-chmod +x "$tmp/pkg/blood-install"
-tar -czf "$tmp/asset.tar.gz" -C "$tmp/pkg" blood-install
+chmod +x "$tmp/pkg/hemo"
+tar -czf "$tmp/asset.tar.gz" -C "$tmp/pkg" hemo
 if command -v sha256sum >/dev/null 2>&1; then sha=$(sha256sum "$tmp/asset.tar.gz" | cut -d' ' -f1)
 else sha=$(shasum -a 256 "$tmp/asset.tar.gz" | cut -d' ' -f1); fi
 
@@ -53,7 +53,7 @@ run_cases() {
   printf '%s\n' "$out" | grep -q '^args:--version 0.0.19 --root /a b$' || fail "arguments changed: $out"
   used=$(printf '%s\n' "$out" | sed -n 's/^dir://p')
   [ ! -e "$used" ] || fail "temp directory left: $used"
-  grep -q "^-q --proto =https --tlsv1.2 --max-redirs 5 .* -- https://github.com/own/er/releases/download/v9.9.9/blood-install-$host.tar.gz\$" "$tmp/curl.log" || fail "curl call: $(cat "$tmp/curl.log")"
+  grep -q "^-q --proto =https --tlsv1.2 --max-redirs 5 .* -- https://github.com/own/er/releases/download/v9.9.9/hemo-$host.tar.gz\$" "$tmp/curl.log" || fail "curl call: $(cat "$tmp/curl.log")"
 
   rc=0; run "$tmp/good.sh" --boom </dev/null >/dev/null || rc=$?
   [ "$rc" -eq 143 ] || fail "exit status not passed through: $rc"

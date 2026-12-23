@@ -188,7 +188,7 @@ test "input is refused in the order root, repo, version" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let options = Options { version: "x", repo: "bad", root: .Some("/"), local: .None, set_default: true, plain: true, path_choice: .Ask, skip_checks: true }
         assert install_refusal(options, "/h") == "toolchain root must not be '/'"
-        options.root = .Some("/tmp/blood-install-none")
+        options.root = .Some("/tmp/hemo-none")
         assert install_refusal(options, "/h") == "invalid repository 'bad': expected owner/repo"
         options.repo = "o/r"
         assert install_refusal(options, "/h") == "invalid version 'x': expected X.Y.Z (e.g. 0.1.0)"

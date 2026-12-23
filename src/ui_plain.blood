@@ -16,7 +16,7 @@ pub fn say(line: str) needs { std.sys.Stdio } {
 
 pub fn warn(text: str) needs { std.sys.Stdio } {
     let shown = terminal.sanitize(text)
-    std.sys.Stdio.eprintln("blood-install: warning: $shown")
+    std.sys.Stdio.eprintln("hemo: warning: $shown")
 }
 
 pub layer PlainReporter: Reporter needs { std.sys.Stdio } {

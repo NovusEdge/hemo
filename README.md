@@ -1,23 +1,23 @@
-# blood-installer
+# hemo
 
 An unofficial terminal installer for the [Blood](https://github.com/anomalyco/blood) toolchain, written in Blood. It is not affiliated with the Blood project.
 
 ## Install
 
 ```sh
-curl -fsSL https://github.com/OWNER/blood-installer/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/OWNER/hemo/releases/latest/download/install.sh | sh
 ```
 
 With options:
 
 ```sh
-curl -fsSL https://github.com/OWNER/blood-installer/releases/latest/download/install.sh | sh -s -- --no-modify-path
+curl -fsSL https://github.com/OWNER/hemo/releases/latest/download/install.sh | sh -s -- --no-modify-path
 ```
 
 To read the script before running it:
 
 ```sh
-curl -fsSLO https://github.com/OWNER/blood-installer/releases/latest/download/install.sh
+curl -fsSLO https://github.com/OWNER/hemo/releases/latest/download/install.sh
 less install.sh
 sh install.sh
 ```
@@ -31,7 +31,7 @@ The toolchain goes under `~/.blood`:
 - `bin/blood` and, when the release has it, `bin/blood-dev`: links into `default`.
 - Lock files in `~/.blood` and `~/.blood/toolchains`.
 
-It adds `~/.blood/bin` to `PATH` with a block in one startup file, marked `# blood-install:`:
+It adds `~/.blood/bin` to `PATH` with a block in one startup file, marked `# hemo:`:
 
 | Shell | File |
 |---|---|
@@ -100,7 +100,7 @@ When you install a newer Blood, they only warn, and the installed `blood --versi
 chmod -R u+w ~/.blood && rm -rf ~/.blood
 ```
 
-Then delete the block that starts with `# blood-install:` from your shell startup file.
+Then delete the block that starts with `# hemo:` from your shell startup file.
 For fish, the block is in `conf.d/blood.fish` under your fish config directory, and you can delete the whole file if the block is all it holds.
 
 ## Build from source
@@ -108,7 +108,7 @@ For fish, the block is in `conf.d/blood.fish` under your fish config directory, 
 With Blood 0.0.19 and clang:
 
 ```sh
-blood build installer.main -o build/blood-install
+blood build installer.main -o build/hemo
 ```
 
 ## Licence

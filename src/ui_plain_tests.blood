@@ -5,7 +5,7 @@ test "escape sequences are removed and line breaks kept" {
         say("one\u{1b}[31m\ntwo\u{1b}")
         warn("curl: \u{1b}]0;title\u{07}(22)\nretry")
         assert std.sys.Stdio.Capture.stdout_text()? == "one\ntwo\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == "blood-install: warning: curl: (22)\nretry\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "hemo: warning: curl: (22)\nretry\n"
     }
 }
 
@@ -21,6 +21,6 @@ test "plain output is lines without escape codes, warnings on stderr" {
             Reporter.emit(.Failed { step: .Verify, error: .Cancelled })
         }
         assert std.sys.Stdio.Capture.stdout_text()? == "Verify...\nInstalled blood 0.0.9 to /r\nDownload: already installed\nwaiting for another installer\n"
-        assert std.sys.Stdio.Capture.stderr_text()? == "blood-install: warning: clang was not found\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "hemo: warning: clang was not found\n"
     }
 }

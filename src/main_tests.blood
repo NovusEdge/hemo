@@ -26,7 +26,7 @@ test "a signal's exit status is 128 plus its number" {
 test "an error is printed without escape sequences" {
     provide { std.sys.Stdio.Capture } {
         assert main_fail(.Io { detail: "bad \u{1b}[2Jtag\nsecond line" }) == 1
-        assert std.sys.Stdio.Capture.stderr_text()? == "blood-install: bad tag\nsecond line\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "hemo: bad tag\nsecond line\n"
     }
 }
 

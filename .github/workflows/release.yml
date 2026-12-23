@@ -39,8 +39,8 @@ jobs:
           HOST: ${{ matrix.host }}
         run: |
           mkdir -p build/pkg
-          tar -xzf "build/dist/blood-install-$HOST.tar.gz" -C build/pkg
-      - run: tests/network.sh build/pkg/blood-install
+          tar -xzf "build/dist/hemo-$HOST.tar.gz" -C build/pkg
+      - run: tests/network.sh build/pkg/hemo
 
   publish:
     needs: [ci, network]
@@ -76,5 +76,5 @@ jobs:
         run: |
           tools/stamp-shim.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" build/dist build/dist/install.sh
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" build/dist/install.sh build/dist/blood-install-*.tar.gz
+          gh release upload "$GITHUB_REF_NAME" build/dist/install.sh build/dist/hemo-*.tar.gz
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

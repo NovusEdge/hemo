@@ -13,7 +13,7 @@ shim=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/shim/install.sh
 [[ $tag =~ ^v[A-Za-z0-9._+-]+$ ]] || die "not a release tag: $tag"
 
 digest() { # HOST
-    local archive="$dist/blood-install-$1.tar.gz" line
+    local archive="$dist/hemo-$1.tar.gz" line
     [ -f "$archive" ] || die "missing archive: $archive"
     if command -v sha256sum >/dev/null 2>&1; then
         line=$(sha256sum "$archive")

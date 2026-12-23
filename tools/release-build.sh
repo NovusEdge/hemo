@@ -12,25 +12,25 @@ case "$(uname -sm)" in
     *) echo "unsupported build host" >&2; exit 1 ;;
 esac
 
-archive=build/dist/blood-install-$host.tar.gz
+archive=build/dist/hemo-$host.tar.gz
 mkdir -p build/dist build/pkg
 # A failed run must not leave an earlier archive that looks like its result.
 rm -f "$archive"
 
 if [ -n "$target" ]; then
     # generic: the installer has to start on a CPU too old for Blood in order to say so.
-    BLOOD_CPU=generic "$blood" build installer.main --target "$target" -o build/pkg/blood-install
+    BLOOD_CPU=generic "$blood" build installer.main --target "$target" -o build/pkg/hemo
     # Blood 0.0.19 can link static glibc for a musl target and report success (upstream #2374).
     # grep reads the file itself: in `strings | grep -q` under pipefail, the SIGPIPE that strings
     # gets on an early match fails the pipeline, and the check would pass a glibc binary.
-    if grep -q GLIBC_ build/pkg/blood-install; then
+    if grep -q GLIBC_ build/pkg/hemo; then
         echo "linked against glibc instead of musl; set BLOOD_MUSL_SYSROOT" >&2
         exit 1
     fi
 else
-    "$blood" build installer.main -o build/pkg/blood-install
+    "$blood" build installer.main -o build/pkg/hemo
 fi
 
 cp LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt build/pkg/
-tar -czf "$archive" -C build/pkg blood-install LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
+tar -czf "$archive" -C build/pkg hemo LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
 ls -l "$archive"

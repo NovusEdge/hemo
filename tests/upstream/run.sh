@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Runs upstream's install.sh tests against blood-install.
+# Runs upstream's install.sh tests against hemo.
 # Three cases are cut: 15 fakes `sleep`, 24 fakes `uname`, 26 counts gzip calls, and the binary
 # uses none of the three. tests/e2e and release_tests.blood cover what they were for.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-bin=$(realpath "${1:-$repo/build/blood-install}")
+bin=$(realpath "${1:-$repo/build/hemo}")
 mkdir -p "$repo/build/tmp"
 work=$(mktemp -d "$repo/build/tmp/upstream.XXXXXX")
 trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT

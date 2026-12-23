@@ -59,7 +59,7 @@ test "the edit is one marked block, added once" {
         let edit: StartupEdit = .Append { file: rc.clone(), line: path_line("/bin/bash", "/r/bin") }
         assert apply_startup_edit(edit, "/r/bin")?.changed
         let once = std.sys.Fs.read_text(rc)?
-        assert once == "alias ll=ls\n# blood-install: /r/bin\nexport PATH=\"/r/bin:$$PATH\"\n"
+        assert once == "alias ll=ls\n# hemo: /r/bin\nexport PATH=\"/r/bin:$$PATH\"\n"
         assert !apply_startup_edit(edit, "/r/bin")?.changed
         assert std.sys.Fs.read_text(rc)? == once
     }
@@ -70,7 +70,7 @@ test "a block for another root is reported and the new line still added" {
         let dir = std.r#test.TempDir.with_prefix("shellrc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let rc = dir.join(".bashrc")?
-        std.sys.write_text(rc, "# blood-install: /old/bin\nexport PATH=\"/old/bin:$$PATH\"\n")?
+        std.sys.write_text(rc, "# hemo: /old/bin\nexport PATH=\"/old/bin:$$PATH\"\n")?
         let done = apply_startup_edit(.Append { file: rc.clone(), line: path_line("/bin/bash", "/r/bin") }, "/r/bin")?
         assert done.changed && done.warning.contains("/old/bin")
         assert std.sys.Fs.read_text(rc)?.contains("/r/bin:")
@@ -88,11 +88,11 @@ test "fish keeps the user's lines and reports another root's block" {
         std.sys.Fs.symlink("$t/dotfiles", "$t/.config/fish/conf.d")?
         let edit = startup_edit(shellrc_env(t, "/usr/bin/fish"), .LinuxX64, "/r/bin", .None)
         let file = shellrc_file(edit)
-        let before = "set -g x 1\n# blood-install: /old/bin\nfish_add_path -g /old/bin\n"
+        let before = "set -g x 1\n# hemo: /old/bin\nfish_add_path -g /old/bin\n"
         std.sys.write_text(file, before)?
         let done = apply_startup_edit(edit, "/r/bin")?
         assert done.changed && done.warning.contains("/old/bin")
-        assert std.sys.Fs.read_text(file)? == "$before# blood-install: /r/bin\nfish_add_path -g /r/bin\n"
+        assert std.sys.Fs.read_text(file)? == "$before# hemo: /r/bin\nfish_add_path -g /r/bin\n"
     }
 }
 
@@ -102,7 +102,7 @@ test "fish's conf.d is created when missing" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let edit = startup_edit(shellrc_env(dir.path(), "/usr/bin/fish"), .LinuxX64, "/r/bin", .None)
         assert apply_startup_edit(edit, "/r/bin")?.changed
-        assert std.sys.Fs.read_text(shellrc_file(edit))? == "# blood-install: /r/bin\nfish_add_path -g /r/bin\n"
+        assert std.sys.Fs.read_text(shellrc_file(edit))? == "# hemo: /r/bin\nfish_add_path -g /r/bin\n"
     }
 }
 

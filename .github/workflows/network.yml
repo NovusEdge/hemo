@@ -40,7 +40,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang musl-dev binutils
       # release-build.sh packs the licence files too, so this also builds what a release ships.
       - run: tools/release-build.sh
-      - run: tests/network.sh build/pkg/blood-install
+      - run: tests/network.sh build/pkg/hemo
 
   report:
     needs: network

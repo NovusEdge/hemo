@@ -50,13 +50,13 @@ jobs:
       # A dev-profile test binary does not link on 0.0.19 once a test allocates.
       - run: blood test --release
       - run: tools/release-build.sh
-      - run: tests/upstream/run.sh build/pkg/blood-install
-      - run: tests/e2e/run.sh build/pkg/blood-install
+      - run: tests/upstream/run.sh build/pkg/hemo
+      - run: tests/e2e/run.sh build/pkg/hemo
       - run: tests/shim_test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.host }}
-          path: build/dist/blood-install-${{ matrix.host }}.tar.gz
+          path: build/dist/hemo-${{ matrix.host }}.tar.gz
           if-no-files-found: error
 
   lint:

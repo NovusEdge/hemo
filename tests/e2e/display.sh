@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-bin=$(realpath "${1:-$repo/build/blood-install}")
+bin=$(realpath "${1:-$repo/build/hemo}")
 . "$repo/tests/e2e/lib.sh"
 
 export LANG=C.UTF-8 LC_ALL=C.UTF-8

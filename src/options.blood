@@ -2,7 +2,7 @@ namespace installer
 
 /// install.sh:30-38, plus the options only this installer has.
 pub const USAGE: str = """
-    usage: blood-install [options]
+    usage: hemo [options]
       --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or latest)
       --repo OWNER/REPO  GitHub release repository (default: BLOOD_TOOLCHAIN_REPO, BLOOD_RELEASE_REPO, or anomalyco/blood)
       --root DIR         Toolchain root directory (default: BLOOD_HOME or $$HOME/.blood; note: `blood` auto-dispatch reads $$HOME/.blood)
