@@ -78,13 +78,14 @@ pub struct Screen {
     priv detail: str
     priv version: str
     priv started_ns: u64
+    priv edited_startup: bool
     priv result: Option<InstallResult>
 }
 
 pub fn Screen.new() -> Screen {
     let steps: Vec<TuiStep> = []
     for _ in STEPS { steps.push(.Waiting) }
-    Screen { code: 130, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "", version: "", started_ns: 0, result: .None }
+    Screen { code: 130, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "", version: "", started_ns: 0, edited_startup: false, result: .None }
 }
 
 priv fn tui_set_step(mut s: Screen, step: Step, move state: TuiStep) {
@@ -109,8 +110,7 @@ priv fn tui_result(s: Screen) -> InstallResult {
         version: s.version.clone(),
         took_ms: (std.perf.now_ns() - s.started_ns) / 1_000_000,
         was_present: tui_step(s, .Publish) is .Skipped { .. },
-        // A startup file that could not be edited warns and still finishes the step.
-        added_path: tui_step(s, .Path) is .Done && s.warnings.is_empty(),
+        added_path: s.edited_startup,
     }
 }
 
@@ -136,7 +136,12 @@ priv fn tui_apply(mut s: Screen, move event: Event) {
         .Skipped { step, reason } => tui_set_step(mut s, step, .Skipped { reason: reason.clone() }),
         .Failed { step, .. } => tui_set_step(mut s, step, .Failed),
         .Warned { message } => s.warnings.push(message.clone()),
-        .Notice { line } => s.notices.push(line.clone()),
+        .Notice { line } => {
+            // The Path step's only notice reports a written line. It finishes even when the file
+            // could not be written, and it can warn after writing, so neither of those tells.
+            if tui_step(s, .Path) is .Active { s.edited_startup = true }
+            s.notices.push(line.clone())
+        }
     }
 }
 

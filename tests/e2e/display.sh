@@ -86,7 +86,7 @@ NET
 
 # open NAME COLSxROWS PREFIX ARGS...: runs hemo as a user would, in its own home. PREFIX goes before
 # the binary (`env NO_COLOR=1`, `taskset -c 0`), or is empty. `$feed` and `$from` wrap the command in
-# a pipe and a redirection, for the case that needs them.
+# a pipe and a redirection, for the case that needs them. `$early` is a key typed before hemo starts.
 open() {
     local name=$1 size=$2 prefix=$3; shift 3
     dir="$work/pane-$name"
@@ -103,6 +103,7 @@ RUN
     sock="e2e$$-$name"
     tm new-session -d -x "${size%x*}" -y "${size#*x}" "bash $dir/run.sh"
     tm pipe-pane "cat > $dir/raw"
+    [ -z "${early:-}" ] || tm send-keys "$early"
     : > "$dir/go"
 }
 # A key sent right after Escape reads as Alt+key, so a case waits for the next screen in between.
@@ -186,6 +187,12 @@ grep -qF "$root/bin" "$dir/home/$rc_file" || fail "enter-all: no PATH line"
 "$root/bin/hemo" --installer-version | grep -q '^hemo [0-9]' || fail "enter-all: the kept hemo does not run"
 shows "Installed blood 0.0.99"; shows "Next"
 echo "ok: enter-all"
+
+# An Enter typed while the shim was still downloading must not accept Proceed unseen.
+net early-enter 0.0.99; early=Enter open early-enter 80x24 ""; root=$(root_of early-enter)
+summary; keys q; finished 130 "$root"
+shows "Cancelled. Nothing was changed."; untouched early-enter
+echo "ok: early-enter"
 
 net customize 0.0.99; open customize 80x24 ""; root="$dir/home/other"
 summary; keys 2

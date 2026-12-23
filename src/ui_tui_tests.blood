@@ -82,15 +82,22 @@ priv fn tui_settled(move events: Vec<Event>, code: u8) -> Option<InstallResult> 
 }
 
 test "a settled install knows its version and what it changed" {
-    let fresh = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Done { step: .Publish }, .Done { step: .Path }], 0)
+    let fresh = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Done { step: .Publish }, .Started { step: .Path }, .Notice { line: "Added it" }, .Done { step: .Path }], 0)
     assert fresh is .Some(r) && r.version == "0.0.20" && !r.was_present && r.added_path
     let repeat = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Skipped { step: .Publish, reason: "already installed" }, .Skipped { step: .Path, reason: "already on PATH" }], 0)
     assert repeat is .Some(r) && r.was_present && !r.added_path
 }
 
 test "a startup file that could not be edited does not count as added" {
-    let r = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Warned { message: "could not edit" }, .Done { step: .Path }], 0)
+    let r = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Started { step: .Path }, .Warned { message: "could not edit" }, .Done { step: .Path }], 0)
     assert r is .Some(done) && !done.added_path
+}
+
+test "warnings do not hide an edit to the startup file" {
+    let earlier = tui_settled([.Started { step: .Resolve }, .Warned { message: "clang was not found" }, .Started { step: .Path }, .Notice { line: "Added it" }, .Done { step: .Path }], 0)
+    assert earlier is .Some(a) && a.added_path
+    let own = tui_settled([.Started { step: .Resolve }, .Started { step: .Path }, .Notice { line: "Added it" }, .Warned { message: "another directory is there too" }, .Done { step: .Path }], 0)
+    assert own is .Some(b) && b.added_path
 }
 
 test "a failed or cancelled install has no result" {

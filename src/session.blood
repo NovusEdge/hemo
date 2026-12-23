@@ -215,6 +215,10 @@ priv fn session_run_tui(options: Options, move facts: RootFacts, env: HostEnv, c
         let versions = fork { session_list_versions(lists, options.repo, env.entries, inbox, waker) }
         let watcher = fork { main_forward_signal(inbox, waker) }
         let ticker = fork { main_tick(inbox, waker) }
+        // Raw mode keeps unread input, so an Enter typed during the download or the first look
+        // would accept a summary nobody has seen. `term_leave` flushes it; with the terminal not
+        // yet entered it does nothing else.
+        let _ = std.os.term_leave(0)
         status = tui.run(mut rt, mut state, config, wake, inbox, session_draw, session_update, { mut s, ev, rx =>
             let action = session_event(mut s, ev, rx)
             session_forward(mut s, request_sink, list_sink)
