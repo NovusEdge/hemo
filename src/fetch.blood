@@ -1,0 +1,92 @@
+namespace installer
+
+pub struct Download { repo: str, version: str, file: str, dir: str }
+
+/// The newest release's tag as published, `v` included (install.sh `resolve_latest_version`).
+/// The redirect is asked first because the API rate-limits unauthenticated callers.
+pub fn latest_tag(repo: str, env: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { FetchError } {
+    let page = "https://github.com/$repo/releases/latest"
+    let head = fetch_curl(["-fsSLI", "--connect-timeout", "30", "--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}"], page, env, .None)?
+    if exit_number(head.status) == 0 {
+        if tag_from_redirect(head.stdout) is .Some(tag) { return tag.clone() }
+    }
+    let api = "https://api.github.com/repos/$repo/releases/latest"
+    let reply = fetch_curl(["-fsSL", "--connect-timeout", "30", "--max-time", "60"], api, env, .None)?
+    if exit_number(reply.status) == 0 {
+        if tag_from_api(std.bytes.of_str(reply.stdout)) is .Some(tag) { return tag.clone() }
+    }
+    fail .LatestUnresolved { repo: repo.clone(), detail: reply.stderr.trim().clone() }
+}
+
+/// Writes `<dir>/<file>`, and curl's header dump to `<dir>/headers` for the progress total.
+pub fn download_asset(d: Download, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { FetchError } {
+    let file = "${d.dir}/${d.file}"
+    let headers = "${d.dir}/headers"
+    // A previous asset's header dump would announce the wrong total until curl overwrites it.
+    fetch_remove(headers)?
+    let url = asset_url(d.repo, d.version, d.file)
+    let flags = [
+        "-fsSL", "--connect-timeout", "30", "--max-time", "600", "--retry", "3", "--retry-delay", "2",
+        "--max-filesize", "$MAX_ARCHIVE_BYTES", "-D", headers.clone(), "-o", file.clone(),
+    ]
+    let meter = Meter { file: file.clone(), headers: headers.clone() }
+    let got = fetch_curl(flags, url, env, .Some(meter))?
+    if exit_number(got.status) != 0 {
+        fetch_remove(file)?
+        fail .DownloadFailed { file: d.file.clone(), tag: "v${d.version}", repo: d.repo.clone(), detail: got.stderr.trim().clone() }
+    }
+}
+
+/// `-q` must come first: it stops a user's `.curlrc` from changing the flags that follow.
+priv fn fetch_curl(flags: [str], url: str, env: [str], move meter: Option<Meter>) -> std.sys.Output needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { FetchError } {
+    let .Some(curl) = fetch_find_curl(env) else { fail .CurlMissing }
+    let cmd = std.sys.command(curl)
+    for a in ["-q", "--proto", "=https", "--tlsv1.2", "--max-redirs", "5"] { std.sys.arg(mut cmd, a) }
+    for a in flags { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    cmd.env = .Some([e.clone() for e in env])
+    try { run_child(cmd, ChildRun { meter: move meter })? } catch {
+        ChildError.NotFound { .. } => fail .CurlMissing,
+        ChildError.TimedOut { program } => fail .Io { detail: "$program did not finish in time" },
+        ChildError.Io { detail } => fail .Io { detail },
+        ChildError.Cancelled => fail .Cancelled,
+    }
+}
+
+// `spawn_io` would look a bare `curl` up in the installer's own PATH, not in the child's `env`.
+// Relative PATH entries are skipped, as `std.sys.which` skips them.
+priv fn fetch_find_curl(env: [str]) -> Option<str> needs { std.sys.Fs } {
+    for entry in env {
+        if !entry.starts_with("PATH=") { continue }
+        let search_path = "${entry[5..]}"
+        for dir in search_path.split(":") {
+            if !dir.starts_with("/") { continue }
+            let candidate = "$dir/curl"
+            if fetch_is_executable(candidate) { return .Some(candidate) }
+        }
+        return .None
+    }
+    .None
+}
+
+// `Fs.stat` describes a symlink itself, and distributions often install curl behind one.
+priv fn fetch_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        let found = std.sys.Fs.stat(target)?
+        found.kind is .File && (found.mode & 0o111) != 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn fetch_remove(path: str) needs { std.sys.Fs } fails { FetchError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind != std.sys.IoKind.NotFound { fail .Io { detail: io_text(std.sys.io(kind, at)) } }
+        },
+    }
+}
