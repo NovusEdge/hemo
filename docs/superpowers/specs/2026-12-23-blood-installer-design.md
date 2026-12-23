@@ -1,152 +1,281 @@
 # Blood installer: design
 
-Date: 2026-12-23. Status: awaiting owner review.
+Date: 2026-12-23. Status: revised after review, awaiting owner review.
 
 ## Purpose
 
 An unofficial terminal installer for the [Blood](https://github.com/anomalyco/blood) toolchain, written in Blood. It installs the same toolchain, into the same layout, with the same safety checks as upstream's `tools/install/install.sh`, and adds what that script leaves to the user: prerequisite checks with specific failure messages, a download progress display, and the PATH edit.
 
-It lives in its own repository. Upstream takes no outside pull requests, so the hand-off is an issue on `anomalyco/blood` that links this repo. Upstream's `AGENTS.md` says new repo tooling is to be written in Blood and not shell, which is the argument for them adopting it.
+It lives in its own repository under the MIT licence. Upstream takes no outside pull requests, so the hand-off is an issue on `anomalyco/blood` that links this repo. Upstream's `AGENTS.md` says new repo tooling is to be written in Blood and not shell, which is the argument for them adopting it.
 
-Success means: on a clean Linux x86-64, Linux arm64 or macOS arm64 machine, one command produces a working `blood` on PATH in a new shell, and every case in upstream's `install_sh_test.sh` that applies still passes.
+**Reference.** "install.sh" in this document means `tools/install/install.sh` at upstream commit `9aed4b2` on `dev`, which is what the README's `raw/HEAD` link serves, with its 29-case `install_sh_test.sh`. The commit is recorded in the repo as `UPSTREAM_REF` so a later comparison is one `git diff`. The tagged `v0.0.19` script is older and has no smoke test.
+
+**Success.** On a clean Linux x86-64, Linux arm64 or macOS arm64 machine, one command produces a working `blood` on PATH in a new terminal, and the upstream test cases pass as listed under Testing.
 
 ## Out of scope for v1
 
-Windows, uninstall, switching between installed versions, HTTP proxies, and IPv6-only hosts under `--native`. `blood update` already handles upgrades once Blood is installed.
+Windows, uninstall, switching between installed versions, the `gh` fallback, HTTP proxies and IPv6-only hosts under `--native`. `blood update` handles upgrades for an install under `$HOME/.blood`. It refuses any other root, so the installer prints that note when `--root` or `BLOOD_HOME` points elsewhere. The README gives manual uninstall steps.
 
 ## What the user runs
 
 ```sh
 curl -fsSL https://github.com/<owner>/blood-installer/releases/latest/download/install.sh | sh
+curl -fsSL .../install.sh | sh -s -- --no-modify-path     # with options
 ```
 
-The shim is a short POSIX script. It detects the host, downloads `blood-installer-<host>.tar.gz` and `SHA256SUMS.txt` from this repo's release, verifies the checksum, unpacks to a temp directory, and runs the binary with the arguments it was given and stdin reattached to `/dev/tty` when one exists.
+The shim is a POSIX script, checked with `shellcheck` and run under `dash` and `busybox sh` in CI.
+
+- Its whole body is one function called on the last line, so a truncated download runs nothing.
+- The release job stamps the release tag and the three archive digests into it. It downloads the archive from that tag with install.sh's hardened curl flags and compares the digest; there is no separate sums download and no second sums parser.
+- On macOS it checks `sw_vers` for 15 or newer before downloading.
+- It unpacks under `$TMPDIR`, then `$HOME/.cache` if the first is mounted `noexec`, and names `noexec` in the error when both fail.
+- It runs the binary with stdin from `/dev/tty` when `(exec </dev/tty) 2>/dev/null` succeeds, and from `/dev/null` otherwise. It does not `exec`: a trap removes the temp directory and the binary's exit status is passed through.
 
 ## Behaviour
 
-The installer runs these steps in order. Each is one line in the display.
+Input is validated in this order, and the first failure stops the run: options, `--archive`/`--checksums` pairing, root, repo slug, version, host. Then these steps run, each as one line in the display.
 
 | Step | What it does | Failure is |
 |---|---|---|
-| Check machine | OS and architecture; glibc version; CPU level; Clang version; on macOS, Xcode Command Line Tools | fatal for unsupported OS/arch, musl host, glibc below 2.27, CPU below the release baseline; a warning for Clang missing or below 16 and for missing Xcode tools |
-| Resolve version | `latest` through the `releases/latest` redirect, then the GitHub API; or the given `X.Y.Z` | fatal |
-| Download | `SHA256SUMS.txt`, then the archive, into a temp directory | fatal |
+| Check machine | see Machine checks | fatal or a warning, per that section |
+| Resolve version | `latest` through the `releases/latest` redirect (accepted only when curl exits 0), then the top-level `tag_name` from the GitHub API; or the given `X.Y.Z` | fatal |
+| Download | `SHA256SUMS.txt`, then the archive, into `<root>/toolchains/.download-<ver>.<random>` | fatal |
 | Verify | SHA-256 of the archive against its `SHA256SUMS.txt` entry, before any byte is unpacked | fatal |
-| Unpack | gzip and tar, streamed, into `toolchains/.stage-<ver>.<random>` under the root | fatal |
-| Smoke test | staged `blood --version` with a cleaned environment; first line must be `blood <ver>` | fatal |
-| Publish | take the per-version lock, move staging to `toolchains/v<ver>`, swap the `bin/` and `default` symlinks | fatal |
-| PATH | add `<root>/bin` to the shell's startup file, if the user agrees | a warning; the line is printed for manual use |
+| Unpack | gzip and tar, streamed, into `<root>/toolchains/.stage-<ver>.<random>` | fatal |
+| Smoke test | run the staged `blood --version`; see Smoke test | fatal |
+| Publish | take the install lock, re-check, move staging to `toolchains/v<ver>` | fatal |
+| Set default | take the default lock, swap `bin/blood`, `bin/blood-dev`, then `default` | fatal |
+| PATH | add `<root>/bin` to the shell startup file if the user agreed | a warning; the line is printed |
 
-A fatal check message names the measured value and the requirement, for example `glibc 2.26 found; Blood 0.0.19 needs 2.27 or newer`. The CPU check exists so that an old CPU is reported as such, where `install.sh` reports "incompatible CPU/libc or corrupt archive" for three different causes.
+If the requested version is already installed, complete, and from the same source repo, Download through Publish are skipped and shown as already done. **Set default always runs** unless `--no-default` is given, as in install.sh, so rerunning for an installed version makes it the default. `--no-default` also skips PATH, since it creates no `bin/` links.
 
-If the requested version is already installed and complete from the same source repo, the download through publish steps are skipped and shown as already done.
+Downloads go under the root and not `$TMPDIR`: the archive is 125 MB and `/tmp` is often RAM.
+
+### Output and exit codes
+
+Errors go to stderr with the `blood-install: ` prefix and exit 1. SIGINT exits 130 and SIGTERM 143. Notices keep install.sh's wording on stdout (`already installed at`, `Installed blood X to`, `Set default toolchain to`, `already exists and may shadow`). Error messages that exist in install.sh keep its wording.
+
+The run always ends with the PATH line and "open a new terminal, or run: <line>" when `<root>/bin` is not on the current `PATH`.
 
 ### Display
 
-On a terminal, the UI is inline (no alternate screen), built on `pkg/tui`: one row per step with a spinner on the active step and a mark on finished ones, plus a progress bar with bytes and percentage during the download. The final frame stays in scrollback. Ctrl-C stops the child process, removes temp and staging directories, releases the lock, restores the terminal, and exits 130.
+On a terminal the UI is inline (no alternate screen), built on `pkg/tui`: one row per step with a spinner on the active step and a mark on finished ones, a progress bar with bytes and percentage during the download, and "waiting for another installer" during a lock wait. The final state is drawn with a redraw and the UI quits on the following message, so the last frame stays in scrollback.
 
-When stdin or stdout is not a terminal, or `--plain` is given, the same steps print as plain lines with no escape codes. `NO_COLOR` is honoured.
+Plain line output with no escape codes is used when stdin or stdout is not a terminal, when `--plain` is given, when `TERM` is `dumb`, when the locale is not UTF-8, or when the terminal has fewer rows than the frame. `NO_COLOR` is honoured.
+
+### Cancelling
+
+A `std.sys.Signals` watcher for INT, TERM and HUP is raced against the install task; in the TUI, Ctrl-C arrives as a key event and triggers the same cancel. Cancelling aborts a running child, removes the download and staging directories (after `chmod u+w` on their directories, since `std-store/` is read-only), releases locks, and restores the terminal.
+
+The spike did not exercise this path. A second spike runs before the implementation plan and must show, in TUI and plain mode: cancel reaching a task blocked in a child wait, in a lock wait and in `Process.run`; `IoChild.abort` killing curl; exit codes 130 and 143; and how the watcher coexists with the exit handlers `pkg/terminal` installs. If the watcher cannot do this, the mechanism in this section is revised before any code is written.
 
 ### Options
 
-The options and environment variables of `install.sh` keep their names and meaning: `--version`, `--repo`, `--root`, `--archive`, `--checksums`, `--no-default`, `BLOOD_VERSION`, `BLOOD_HOME`, `BLOOD_TOOLCHAIN_REPO`, `BLOOD_RELEASE_REPO`. New ones:
+The options and environment variables of install.sh keep their names, meaning and precedence: `--version`, `--repo`, `--root`, `--archive`, `--checksums`, `--no-default`, `BLOOD_VERSION`, `BLOOD_HOME`, `BLOOD_TOOLCHAIN_REPO`, `BLOOD_RELEASE_REPO`. New ones:
 
 | Option | Meaning |
 |---|---|
 | `--plain` | plain line output even on a terminal |
 | `--modify-path` / `--no-modify-path` | edit, or never edit, the shell startup file without asking |
+| `--skip-checks` | skip the machine checks |
 | `--native` | download with Blood's own HTTP and TLS stack in place of curl |
+| `--installer-version` | print the installer's own version (`--version` means the Blood version) |
 
-With neither PATH option, the installer asks on a terminal and does not edit when there is none.
+### Machine checks
+
+| Check | How | Result |
+|---|---|---|
+| OS and architecture | `std.os.target()`, `host_arch_raw()` | fatal if not Linux x86-64, Linux arm64 or macOS arm64 |
+| libc (Linux) | glibc host: the glibc loader exists (`/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`). musl host: only the musl loader exists. Version from `getconf GNU_LIBC_VERSION`, then `ldd --version` | musl host is fatal; glibc below 2.27 per the rule below; below 2.29 a warning that native tests needing their own directory fail |
+| CPU (Linux) | `/proc/cpuinfo`: `flags` must hold `avx2 bmi2 fma` on x86-64; `Features` must hold `asimddp atomics` on arm64 | per the rule below |
+| C compiler (Linux) | `$BLOOD_CC` if set, else `clang`, `--version` | warning if missing or below 16 |
+| macOS | `sw_vers -productVersion` 15 or newer; `xcode-select -p` succeeds. `clang` is not run, because without the tools it opens an install dialog | warning |
+
+The glibc and CPU thresholds are facts about Blood 0.0.19. A failure is fatal when the version being installed is no newer than `CHECKED_THROUGH`, a constant holding the newest Blood version the table was checked against. For a newer version it is a warning, and the smoke test decides. A value that cannot be determined is a warning. When the smoke test fails, its error names any check that warned as the likely cause.
+
+A fatal message gives the measured value and the requirement: `glibc 2.26 found; Blood 0.0.19 needs 2.27 or newer`.
 
 ### Downloads
 
-curl is the default transport, with the flags `install.sh` uses (`--proto =https --tlsv1.2 --max-redirs 5 --retry 3`, connect and total timeouts). It runs as a child process; the UI reads the growing file's size for the progress bar. The total comes from a prior `HEAD` request and the bar becomes a byte counter when no length is known.
+curl is the default transport and is found through `PATH`. It runs as a child process with stderr captured (inheriting it would corrupt the display) and included in any download error. The argument list follows install.sh, with `-q` first so a user's `.curlrc` cannot change it and `--` before the URL:
 
-Blood's TLS stack is marked unaudited upstream, and the checksum file arrives over the same connection as the archive, so a TLS flaw would not be caught by the checksum. `--native` therefore stays opt-in, prints one line saying the stack is unaudited, follows redirects by hand, and refuses any non-HTTPS hop. When curl is absent and `--native` was not given, the installer stops and names both options. It never falls back silently.
+```
+curl -q --proto =https --tlsv1.2 --max-redirs 5 -fsSL --connect-timeout 30 --max-time 600
+     --retry 3 --retry-delay 2 --max-filesize 536870912 -D <headers> -o <dest> -- <url>
+```
+
+The progress total is the `Content-Length` of the last header block in `<headers>`; without one, the bar becomes a byte counter. There is no separate HEAD request, so a full install makes the same four curl calls as install.sh. The UI polls the size of `<dest>`.
+
+Blood's TLS stack is marked unaudited upstream, and the checksum file arrives over the same connection as the archive, so a TLS flaw would not be caught by the checksum. `--native` therefore stays opt-in, prints one line saying the stack is unaudited, follows redirects by hand, and refuses any non-HTTPS hop. When curl is absent and `--native` was not given, the installer stops and names both options. It never falls back on its own.
+
+When `SHA256SUMS.txt` has no entry for this host's archive, the error is `release X has no <host> archive`.
+
+### Smoke test
+
+The staged binary runs as `blood --version` with:
+
+- working directory: the physical path of the download directory;
+- `BLOOD_DB`, `BLOOD_HOME` and `BLOOD_STD_STORE` removed from the environment;
+- `TMPDIR` set to that same absolute path, `BLOOD_TOOLCHAIN=local`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_CALLS=off`;
+- environment variables that are not valid UTF-8 dropped.
+
+The first stdout line must equal `blood <ver>` or start with `blood <ver> `. Stderr is captured and shown only on failure. The two failure messages are install.sh's.
 
 ### PATH edit
 
+The question is asked in plain text before the display starts, when stdin and stdout are both terminals and neither PATH option was given. Enter means yes; end-of-file or any other answer means no. With no terminal and no option, the file is not edited. The answer is applied at the PATH step.
+
 | `$SHELL` | File | Line |
 |---|---|---|
-| bash | `~/.bashrc`, and `~/.bash_profile` on macOS | `export PATH="<root>/bin:$PATH"` |
-| zsh | `${ZDOTDIR:-~}/.zshrc` | same |
-| fish | `~/.config/fish/conf.d/blood.fish` | `fish_add_path <root>/bin` |
+| bash, Linux | `~/.bashrc` | `export PATH="<root>/bin:$PATH"` |
+| bash, macOS | the first that exists of `~/.bash_profile`, `~/.bash_login`, `~/.profile`; `~/.bash_profile` is created only when none does | same |
+| zsh | `.zshrc` in the directory printed by `zsh -c 'print -r -- ${ZDOTDIR:-$HOME}'` | same |
+| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/blood.fish`, written whole | `fish_add_path -g <root>/bin` |
 | other | none | the line is printed |
 
-The edit appends one marked block, is skipped when the marker or the directory is already present in the file, and is skipped when `<root>/bin` is already on `PATH`. The prompt shows the file and the exact line first.
+Rules:
+
+- `<root>` is the physical absolute root, also for the "already on PATH" test. A relative `--root` never reaches a startup file as a relative entry.
+- The file is edited only when that path matches `[A-Za-z0-9_./+@-]+`. Any other path gets the printed line and a warning, which avoids a quoting routine per shell.
+- The edit is one marked block appended through an append-mode open, never a rename, so a startup file that is a symlink stays one. A leading newline is added when the file does not end in one. A file that cannot be opened for append gets the printed line.
+- Nothing is written when the exact line is already present or `<root>/bin` is already on `PATH`. A marker that names a different directory produces a warning and the new line is appended.
+
+### Shadowing
+
+Besides install.sh's note for a regular file at `~/.local/bin/blood`, the installer compares the first `blood` on `PATH` with `<root>/bin/blood` and names the other one when they differ.
 
 ## Safety requirements
 
-These carry over from `install.sh` and each has a test.
+Each has a test.
 
-- `SHA256SUMS.txt` parsing accepts the two-space and space-star separators, CRLF and a `./` prefix, and rejects malformed, conflicting or missing entries.
-- Checksum comparison happens before unpacking.
-- Archive entries are limited to regular files and directories. Absolute paths, drive letters, `..` segments, duplicates, symlinks, hard links and devices are refused, and files are created exclusively so an existing path is never followed.
-- File modes and modification times are restored to the nanosecond. The compiler trusts its bundled proof of `std` by file time; losing the times makes a user's first check re-verify `std`.
-- Staging is on the same volume as the target, so publishing is one rename.
-- The root, `toolchains/` and `bin/` must be real directories. A real file or directory at a symlink path is never overwritten.
-- `.source-repo` and `.archive-sha256` are written into the installed toolchain.
-- A regular file at `~/.local/bin/blood` produces the shadowing note.
+**Root.** `root.blood` ports install.sh's rules, with upstream test cases 18 to 22 as its acceptance list: `/` and its aliases through `..` and symlinks, trailing `/` and `/.`, a symlinked root reached through `link/.` or `link/sub/..`, missing parents, a leading `-`, a newline. The root, `toolchains/` and `bin/` must be real directories.
 
-One deliberate difference: the lock. `install.sh` creates a directory at `toolchains/.install-<ver>.lock`; the compiler's `blood update` takes `flock` on a regular file at the same path and never removes it. The installer uses `flock` like the compiler, and when it finds a directory there it treats `install.sh` as the holder and waits up to 300 seconds.
+**Checksums.** The parser accepts the two-space and space-star separators, CRLF and a `./` prefix, and rejects malformed, conflicting or missing entries. Comparison happens before unpacking. The archive is opened once, no-follow, as a regular file, and that one descriptor is used for hashing and then for unpacking, so `--archive FILE` cannot be swapped in between.
+
+**Unpacking.**
+
+- The staging directory is created exclusively with mode 0700 and checked with `lstat`. It becomes 0755 after extraction.
+- `pkg/tar`'s extract options reject absolute paths, drive prefixes, `..`, duplicates and devices. They admit in-root symlinks and hard links, so the installer refuses every entry whose kind is not regular file or directory.
+- Files are created exclusively. Modes are masked with `0o777`. `blood` and `blood-dev` get the execute bit.
+- Modes and modification times are restored to the nanosecond; for directories, after all entries, deepest first. The compiler trusts its bundled proof of `std` by file time, and losing the times makes a user's first check re-verify `std`.
+- Limits: 512 MiB archive, 1 GiB unpacked, 100,000 entries.
+- A `.source-repo` or `.archive-sha256` inside the archive is removed, and fresh ones are written.
+
+| Reader result | Message |
+|---|---|
+| path rejected: absolute, drive prefix, parent escape | install.sh's three `archive contains unsafe ... path` messages, without the member name, which the reader does not expose |
+| link rejected, or an entry that is not a file or directory | `archive contains unsafe non-regular entry (only files and directories are permitted)` |
+| gzip error or any other tar error | `failed to unpack archive: <name>` |
+
+**Publish.** Under the install lock the target is checked again; a complete install from the same repo that appeared meanwhile is kept and reported as `was installed concurrently`. An existing target that is incomplete or from another repo is renamed aside, the staging directory is renamed into place, and the old one is then removed after `chmod u+w` on its directories. Staging is on the same volume, so publishing is one rename.
+
+**Set default.** Order: `bin/blood`, `bin/blood-dev` when present, `default` last, then removal of a stale `bin/blood-dev` link. Each swap creates the link under a temp name and renames it over the target. A real file or directory at a link path is never overwritten.
+
+**Locks.** Two deliberate differences from install.sh, both matching the compiler:
+
+- The install lock is `flock` on a regular file at `toolchains/.install-<ver>.lock`, opened no-follow and rejected if it is not a regular file. install.sh creates a directory at that path, so a directory there means install.sh holds the lock: sleep one second and retry. Once the file is open, the lock is polled non-blocking so a cancel is seen. Both waits share one 300-second deadline and end with install.sh's timeout message. The lock file and a lock directory are never removed.
+- The symlink swap is done under `flock` on `<root>/.default.lock`, which the compiler takes for `blood update` and `blood toolchain default`.
 
 ## Structure
 
-One package, `installer`, pinned with `toolchain: "0.0.19"` and a committed `package.lock`. Dependencies: `tui`, `terminal`, `tar` from upstream (`source: .Blood`), plus `http` and `http.tls` for `--native`.
+One package, `installer`, pinned to the newest Blood release at the time the build starts, with a committed `package.lock`. Dependencies: `tui`, `terminal`, `tar` from upstream (`source: .Blood`), plus `http` and `http.tls` for `--native`.
 
-| File | Responsibility | Depends on |
-|---|---|---|
-| `main.blood` | parse options, pick TUI or plain, run, map the result to an exit code | all |
-| `plan.blood` | the ordered steps, the `Event` type they emit (`started`, `progress`, `done`, `warned`, `failed`), and the `Reporter` interface that receives events | nothing |
-| `checks.blood` | machine checks; pure parsers for `ldd --version`, `clang --version`, `/proc/cpuinfo` | process, fs |
-| `release.blood` | semver and repo-slug validation, asset names and URLs, latest-version resolution | fetch |
-| `fetch.blood` | curl child with size polling; native streaming client | process, http |
-| `verify.blood` | `SHA256SUMS.txt` parser, streaming SHA-256 | fs |
-| `unpack.blood` | gzip into tar into a staging directory, with the entry rules above | tar, fs |
-| `publish.blood` | completeness and provenance checks, smoke test, lock, rename, symlink swap | fs, process |
-| `shellrc.blood` | pick the startup file, build and apply the edit | fs, env |
-| `ui_tui.blood`, `ui_plain.blood` | the two `Reporter` implementations | plan, tui |
+| File | Responsibility |
+|---|---|
+| `main.blood` | wire the modules, ask the PATH question, pick the reporter, exit |
+| `options.blood` | argument and environment parsing, pairing rules |
+| `errors.blood` | one top-level `Error` enum, `message(e) -> str`, `exit_code(e) -> u8` |
+| `plan.blood` | the ordered steps, the `Event` type (`started`, `progress`, `done`, `warned`, `failed { error }`), the `Reporter` interface |
+| `root.blood` | root normalisation and the lstat walk |
+| `checks.blood` | machine checks; pure parsers for tool versions and cpuinfo |
+| `release.blood` | semver and repo-slug validation, host mapping, asset names and URLs, latest-version resolution |
+| `fetch.blood` | curl child with header parsing and size polling; native streaming client |
+| `verify.blood` | sums parser, streaming SHA-256 |
+| `unpack.blood` | gzip into tar into a staging directory, with the entry rules and the message mapping |
+| `smoke.blood` | child environment and the `--version` check |
+| `publish.blood` | completeness and provenance checks, install lock, rename |
+| `default.blood` | default lock, symlink swaps, shadowing note |
+| `shellrc.blood` | startup-file selection, path safety test, the edit |
+| `ui_tui.blood`, `ui_plain.blood` | the two reporters |
 
-The install logic runs on a forked task and knows only `Reporter`. The TUI reporter forwards events through the `tui` inbox and wakes the UI; the plain reporter prints. The PATH question is the one place the logic waits on the UI, through a reply channel.
+Rules that keep this buildable in Blood 0.0.19:
 
-Error handling: each module has one error enum whose variants carry the values the message needs. `main` is the only place that turns an error into text and an exit code. Messages that exist in `install.sh` keep its wording so anything matching on them keeps working.
+- Every public function fails with exactly one error type, its module's enum, and wraps `IoError`, `tar.Error`, gzip errors and `Malformed` at the call. A function that fails with two types cannot be caught with one arm.
+- `errors.Error` has one variant per module enum. `plan` depends only on `errors`. Both reporters and `main` render through `errors.message`, so there is one place that turns an error into text.
+- The install logic runs on a forked task and knows only `Reporter`. `started`, `done`, `warned` and `failed` events must be delivered (a blocking send); `progress` is lossy (`try_send`).
+- No module waits on the UI: the PATH question is asked before the display starts.
 
 ## Testing
 
-- **Unit tests** beside each file for the pure parts: sums parser, semver, repo slug, root normalisation, version parsers, CPU flag parsing, shell-file selection and idempotent edit.
-- **Archive tests** on synthetic archives built in the test: traversal, absolute path, symlink, hard link, duplicate, read-only directory, fractional mtimes. Extraction is compared against expected mode and mtime.
-- **End-to-end tests** run the built binary with `--archive`, `--checksums`, `--root <temp>` and `--plain`, covering the applicable cases of upstream's `install_sh_test.sh`: bad checksum leaves nothing behind, idempotent rerun, upgrade removes a stale `blood-dev` link, `--no-default`, concurrent installs, SIGINT and SIGTERM cleanup, pre-existing lock file and lock directory.
-- **TUI test**: one run under a pseudo-terminal asserting exit code, final frame and restored terminal state.
-- **Network test**, run by hand and in the release job only: a real install of the latest release into a temp root.
+**Unit tests** beside each file: sums parser, semver, repo slug, host mapping, root normalisation, option pairing, version and cpuinfo parsers, the `CHECKED_THROUGH` rule, curl header parsing, shell-file selection, the path safety test, and the idempotent edit including a symlinked file, a file with no trailing newline and a marker for another root.
+
+**Archive tests** on synthetic archives built in the test: traversal, absolute path, in-root symlink, absolute symlink, hard link, duplicate, setuid bit, bundled receipts, read-only directory, fractional mtimes, each size limit.
+
+**Upstream cases.** A two-line `install.sh` wrapper execs the built binary with `--plain`, and upstream's `install_sh_test.sh` runs against it unmodified where the table says "same". Its fake `curl` works because curl is found through `PATH`.
+
+| Upstream case | Status |
+|---|---|
+| 1, 2 bad and conflicting checksum | same |
+| 3 install, links, shadow note | same |
+| 4 idempotent rerun | same |
+| 5 upgrade drops stale `blood-dev` | same |
+| 6 `--no-default` | same |
+| 7 refuses a real `bin/blood` | same |
+| 8 invalid version | same |
+| 9, 10 symlink and traversal archives | same |
+| 11 other `--repo` replaces | same |
+| 12, 13, 17 latest by redirect, API fallback, curl exit 22 | same |
+| 14 curl stderr shown | same |
+| 15 SIGINT during lock wait | adapted: the test signals the installer process itself |
+| 16 SIGTERM during download | same |
+| 18 to 22 root rules | same |
+| 23 receipts | same |
+| 24 arm64 mapping through fake `uname` | replaced by a unit test of the host mapping |
+| 25 curl hardening, four calls | same |
+| 26 gzip called once | not applicable; assert the download directory is gone |
+| 27 corrupt gzip with a matching digest | same |
+| 28, 29 smoke test | same |
+
+**Added end-to-end cases:** install A, install B, rerun A, and `default` points at A; a leftover regular file at the install lock path (the state `blood toolchain install` leaves) does not block; a lock directory blocks until removed; two installers at once.
+
+**Display test:** one run under a pseudo-terminal asserting the exit code, the final frame and the restored terminal state, and one cancelled run.
+
+**Network tests:** a real install of `latest` into a temp root, with curl and with `--native`. They run in the release job and in a scheduled daily workflow on all three hosts, which opens an issue on failure, so a changed upstream layout is noticed between releases and does not block the release that fixes it.
 
 ## Build and release
 
-GitHub Actions builds three archives on a tag, each holding the binary, `LICENSE` and `THIRD-PARTY-NOTICES.md` (upstream's MIT notice and the notices for linked `std` and package code, plus musl's licence on Linux):
+GitHub Actions builds three archives on a tag. Each holds the binary, `LICENSE`, `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt` (upstream's notices for linked `std` and package code, plus musl's licence on Linux).
 
 | Host | Runner | Build |
 |---|---|---|
-| linux-x86_64 | Ubuntu x86-64 | static musl, `BLOOD_CPU=generic`, `BLOOD_MUSL_SYSROOT` set |
-| linux-arm64 | Ubuntu arm64 | static musl, `BLOOD_CPU=generic`, `BLOOD_MUSL_SYSROOT` set |
+| linux-x86_64 | Ubuntu x86-64 | static musl, `BLOOD_CPU=generic` |
+| linux-arm64 | Ubuntu arm64 | static musl, `BLOOD_CPU=generic` |
 | macos-arm64 | macOS 15 | default build |
 
-Static musl removes any glibc floor from the installer itself, and `generic` lets it start on a CPU older than Blood supports so it can report that. The Linux jobs fail if `strings` finds `GLIBC_` in the binary: on a host that has both libcs, Blood 0.0.19 links static glibc for a musl target without warning unless the sysroot variable is set. The spike measured about 1.2 MB for a static TUI binary.
+- Every job installs Blood with upstream's `install.sh`, fetched at `UPSTREAM_REF`, at the pinned version. Upstream's `setup-blood` action has no Linux arm64 support.
+- The Linux jobs `apt-get install clang musl-dev`, which provides `/usr/lib/<arch>-linux-musl`, the first directory Blood's linker tries, so `BLOOD_MUSL_SYSROOT` stays unset. They fail if `strings` finds `GLIBC_` in the binary: on a host with both libcs, Blood 0.0.19 can link static glibc for a musl target and report success.
+- The release is created as a draft, assets are uploaded, the tag and digests are stamped into `install.sh`, and then it is published, so `releases/latest/download/install.sh` never points at a release without its archives.
 
-The release also carries `install.sh` (the shim) and `SHA256SUMS.txt`.
+Static musl removes any glibc floor from the installer itself, and `generic` lets it start on a CPU older than Blood supports and report that. The spike's 1.2 MB figure is for a TUI-only binary; the real one also links `tar`, gzip and, for `--native`, `http` and `tls`.
+
+## Build order
+
+1. Cancel spike (see Cancelling), then the implementation plan.
+2. Everything except `--native`, through a tagged release that passes the network test with curl.
+3. `--native`, as its own release. It is the largest optional piece: five more packages, IPv4 only, TLS 1.3 only, no proxy.
 
 ## Risks
 
-- **No compatibility promise upstream.** Blood APIs, the archive layout and asset names can change in any release. The toolchain pin and lockfile fix the build; the end-to-end network test in the release job catches a changed release layout.
-- **macOS is tested only in CI.** There is no local Mac. Keychain trust roots matter only under `--native`.
-- **arm64 musl** was not built in the spike (no sysroot on the dev machine). The CI job is the first real test.
-- **Trust.** Users run a binary from a third-party repo to install a compiler. The shim verifies its checksum, the source is open, and the README says plainly that this is unofficial.
+- **No compatibility promise upstream.** Blood APIs, the archive layout and asset names can change in any release; 0.0.20 followed 0.0.19 by a day. The toolchain pin and lockfile fix the build. The daily network test catches a changed release layout. `CHECKED_THROUGH` keeps stale thresholds from blocking a newer Blood.
+- **macOS is tested only in CI.** There is no local Mac.
+- **arm64 musl** was not built in the spike. The CI job is its first test.
+- **Trust.** Users run a binary from a third-party repo to install a compiler. The shim pins the digest, the source is open, and the README says plainly that this is unofficial.
+- **GitHub's `latest` can be a dev-channel release**, newer than the stable version `blood update` reads. This matches install.sh and is noted in the README.
 
-## Upstream issues to file
+## Upstream issues
 
-Separate from the installer hand-off, with reproductions from `spike/RESULT.md`:
+Separate from the installer hand-off:
 
-1. `--target x86_64-unknown-linux-musl` links static glibc without warning when `/usr/lib` holds glibc's `crt1.o` and `libc.a` (Arch).
-2. `install.sh` and the compiler use incompatible locks on the same path.
-3. Three diagnostics that do not name the cause: a bare catch arm over two error types, `errdefer` that consumes a value followed by a fallible consume, and `match try f() {` / a struct literal in an `if` condition.
-
-Each is checked against open issues first.
+1. Filed as anomalyco/blood#2374: a musl target links static glibc on a glibc host that has the musl loader installed.
+2. Drafted: install.sh cannot take the install lock after the compiler has installed that version, because one uses `mkdir` and the other `flock` on the same path.
+3. Three diagnostics that do not name the cause (`spike/RESULT.md`, Q8), to be retested on 0.0.20 and filed only if they still reproduce.
