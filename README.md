@@ -8,7 +8,24 @@ An unofficial terminal installer for the [Blood](https://github.com/anomalyco/bl
 curl -fsSL https://github.com/NovusEdge/hemo/releases/latest/download/install.sh | sh
 ```
 
-With options:
+On a terminal this opens a summary that shows the version, the install location, whether that version becomes the default, and what happens to `PATH`.
+The menu under it has these choices:
+
+- Proceed. On a new machine it is selected, so Enter installs the latest Blood with the settings shown.
+- Customize installation, which asks for the version, the location, the default and the `PATH` edit.
+- Cancel installation. `q`, Esc and Ctrl-C cancel too.
+
+Nothing is changed before you choose to proceed.
+The summary needs a terminal for input and output, at least 20 rows and 48 columns, a UTF-8 locale, `TERM` set to something other than `dumb`, and no `--plain`.
+Without those, the install starts in plain lines.
+
+In a script or CI job, pass `-y`. A job that has a pseudo-terminal would otherwise wait for a key.
+
+```sh
+curl -fsSL https://github.com/NovusEdge/hemo/releases/latest/download/install.sh | sh -s -- -y
+```
+
+With other options:
 
 ```sh
 curl -fsSL https://github.com/NovusEdge/hemo/releases/latest/download/install.sh | sh -s -- --no-modify-path
@@ -29,7 +46,10 @@ The toolchain goes under `~/.blood`:
 - `toolchains/v<version>/`: the installed toolchain.
 - `default`: a link to the version in use.
 - `bin/blood` and, when the release has it, `bin/blood-dev`: links into `default`.
+- `bin/hemo`: a copy of the installer, for later updates. A newer `hemo` or another program already at that path is kept.
 - Lock files in `~/.blood` and `~/.blood/toolchains`.
+
+With `--no-default`, only `toolchains/v<version>/` and the lock files are written.
 
 It adds `~/.blood/bin` to `PATH` with a block in one startup file, marked `# hemo:`:
 
@@ -40,7 +60,13 @@ It adds `~/.blood/bin` to `PATH` with a block in one startup file, marked `# hem
 | zsh | `.zshrc` in `$ZDOTDIR`, else in `~` |
 | fish | `~/.config/fish/conf.d/blood.fish` (under `$XDG_CONFIG_HOME` if set) |
 
-It asks before editing the file, and Enter, `y` and `yes` mean yes. With no terminal and no `--modify-path`, nothing is edited.
+Whether it edits the file depends on how it runs, unless `--modify-path`, `--no-modify-path` or `-y` decides:
+
+- With the summary, the "Add to PATH" line shows the file and starts at yes. Proceeding makes the edit, and Customize can turn it off.
+- On a terminal without the summary, such as with `--plain`, it asks `[Y/n]`, and Enter, `y` and `yes` mean yes.
+- Without a terminal, nothing is edited.
+
+`-y` means yes, with or without a terminal. `--no-modify-path` overrides it.
 For other shells, or a path with characters outside `A-Za-z0-9_./+@-`, it prints the line for you to add.
 
 ## Options
@@ -49,10 +75,11 @@ For other shells, or a path with characters outside `A-Za-z0-9_./+@-`, it prints
 |---|---|---|
 | `--version VER` | `BLOOD_VERSION` | install exact `X.Y.Z` version, or `latest` (default) |
 | `--repo OWNER/REPO` | `BLOOD_TOOLCHAIN_REPO`, then `BLOOD_RELEASE_REPO` | GitHub release repository (default `anomalyco/blood`) |
-| `--root DIR` | `BLOOD_HOME` | toolchain root (default `~/.blood`) |
+| `--root DIR` | `BLOOD_HOME` | toolchain root (default: the root this `hemo` is installed in, else `~/.blood`) |
 | `--archive FILE` | | install from a local `.tar.gz`; needs `--checksums` and an exact `--version` |
 | `--checksums FILE` | | local `SHA256SUMS.txt` to verify `--archive` against |
-| `--no-default` | | install into `toolchains/v<version>` only, with no links and no `PATH` edit |
+| `--no-default` | | install into `toolchains/v<version>` only, with no links, no `PATH` edit and no copy of `hemo` |
+| `-y`, `--yes` | | install with the given or default options, without the summary |
 | `--plain` | | plain line output even on a terminal |
 | `--modify-path` | | edit the shell startup file without asking |
 | `--no-modify-path` | | never edit the shell startup file |
@@ -62,6 +89,22 @@ For other shells, or a path with characters outside `A-Za-z0-9_./+@-`, it prints
 
 A command-line option overrides its environment variable. `BLOOD_CC` names the C compiler that the machine check looks at.
 The install script unpacks the installer under `$TMPDIR`, or under `~/.cache` if programs cannot run there.
+
+## Update
+
+To update Blood, run `hemo` again, or `~/.blood/bin/hemo` if that directory is not on your `PATH`.
+The summary shows the installed and the latest version. Its first choice is "Update to `<version>`" when there is a newer one.
+When you have the latest, it is "Nothing to do, exit", and a fourth choice reinstalls that version.
+Older toolchains stay on disk.
+
+To update `hemo` itself:
+
+```sh
+hemo self update
+```
+
+It replaces the installed `hemo` with the newest release of `NovusEdge/hemo`, if that is newer.
+It works only on the copy in a root's `bin`, not on one you built or unpacked elsewhere.
 
 ## Requirements
 
@@ -88,13 +131,27 @@ When you install a newer Blood, they only warn, and the installed `blood --versi
 - The toolchain archive is checked against the release's `SHA256SUMS.txt` before it is unpacked.
   That file arrives over the same connection as the archive, so it detects a damaged download
   and does not protect against someone who can replace both.
+- `hemo self update` checks the new archive against that release's `SHA256SUMS.txt` before unpacking it, with the same limit:
+  it detects damage, not someone who can replace both files.
 
 ## Notes
+
+- Blood 0.0.19 needs `--release` for `blood run` and `blood test`, because its dev-profile standard library does not link.
 
 - `blood update` manages only an install under `~/.blood`, not one made with another `--root` or `BLOOD_HOME`.
 - `latest` here is GitHub's latest release, which can be newer than the stable version `blood update` reads.
 
 ## Uninstall
+
+To remove only `hemo`:
+
+```sh
+hemo self uninstall
+```
+
+Blood and your startup files stay as they are.
+
+To remove Blood, along with the `hemo` inside its directory:
 
 ```sh
 chmod -R u+w ~/.blood && rm -rf ~/.blood
