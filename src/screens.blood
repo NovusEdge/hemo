@@ -1,0 +1,571 @@
+namespace installer
+
+@derive(Eq, Show, Copy)
+pub enum Place { Summary, Version, Root, SetDefault, AddPath, Installing }
+
+pub enum Request {
+    Inspect { number: u64, options: Options }
+    Versions
+    Install { options: Options }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Choice { Proceed, Exit, Customize, Cancel, Reinstall }
+
+@derive(Eq, Show, Copy)
+pub enum Mark { None, Current, Answered, Pending }
+
+pub struct PanelRow {
+    label: str
+    value: str
+    /// For a terminal too narrow for `value`.
+    short: str
+    mark: Mark
+    is_changed: bool
+}
+
+priv enum ScreensLatest { Waiting, Known { version: str }, Failed }
+
+priv enum ScreensList { Unasked, Waiting, Known { versions: Vec<str> }, Failed }
+
+pub struct Screens {
+    pub place: Place
+    /// The exit status when the screens end the program without an install.
+    pub code: Option<u8>
+    pub facts: RootFacts
+    /// The home directory, empty when unknown.
+    pub home: str
+    /// The marked row of `screens_menu` or of `screens_version_choices`.
+    pub selected: u64
+    /// Whether keys go to `typed` on the version question.
+    pub is_typing: bool
+    pub typed: tui.TextInputState
+    pub root: tui.TextInputState
+    /// The answer being given on the two yes/no questions.
+    pub is_yes: bool
+    /// The line under a question: a refusal, or what is being waited for.
+    pub note: str
+    priv options: Options
+    priv default_root: str
+    priv set_default: bool
+    priv wants_path: bool
+    priv wants_reinstall: bool
+    priv is_customized: bool
+    priv latest: ScreensLatest
+    priv list: ScreensList
+    priv request: Option<Request>
+    priv last_number: u64
+    /// The number of the root check whose answer is still wanted.
+    priv awaited: Option<u64>
+}
+
+pub fn Screens.new(options: Options, move facts: RootFacts, home: str) -> Screens {
+    let fallback = options.default_root.clone() ?? "$home/.blood"
+    Screens {
+        place: .Summary,
+        code: .None,
+        facts: move facts,
+        home: home.clone(),
+        selected: 0,
+        is_typing: false,
+        typed: tui.TextInputState.single_line(),
+        root: tui.TextInputState.single_line(),
+        is_yes: false,
+        note: "",
+        options: options.clone(),
+        default_root: trim_root_tail(fallback),
+        set_default: options.set_default,
+        wants_path: options.path_choice != .Leave,
+        wants_reinstall: options.reinstall,
+        is_customized: false,
+        latest: .Waiting,
+        list: .Unasked,
+        request: .None,
+        last_number: 0,
+        awaited: .None,
+    }
+}
+
+/// `-y`: the install starts without the summary.
+pub fn screens_start_install(mut s: Screens) {
+    s.place = .Installing
+    s.request = .Some(.Install { options: screens_options(s) })
+}
+
+pub fn screens_event(mut s: Screens, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if s.place == .Installing { return .None }
+    if ev is terminal.Event.Paste { span } {
+        return screens_paste_text(mut s, std.text.from_utf8_lossy(rx[span.off..span.off + span.len]))
+    }
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        return match s.place {
+            .Summary => screens_on_summary(mut s, code, mods),
+            .Version => screens_on_version(mut s, code, mods, kind),
+            .Root => screens_on_root(mut s, code, mods, kind),
+            .SetDefault | .AddPath => screens_on_yes_no(mut s, code, mods),
+            .Installing => .None,
+        }
+    }
+    .None
+}
+
+pub fn screens_take_request(mut s: Screens) -> Option<Request> {
+    std.mem.replace(mut s.request, .None)
+}
+
+/// The text comes from the network, so it is kept only when it is a version.
+pub fn screens_latest(mut s: Screens, move version: Option<str>) {
+    if version is .Some(text) {
+        if (try check_version(text)).ok() is .Some(bare) {
+            s.latest = .Known { version: bare.clone() }
+            return
+        }
+    }
+    // A failed lookup that arrives late must not hide the version Resolve already found.
+    if s.latest is .Waiting { s.latest = .Failed }
+}
+
+pub fn screens_versions(mut s: Screens, move found: Option<Vec<str>>) {
+    let was_on_last = s.selected + 1 == screens_version_choices(s).len()
+    let old_note = screens_list_note(s)
+    s.list = match move found {
+        .Some(versions) => .Known { versions },
+        .None => .Failed,
+    }
+    if s.place != .Version { return }
+    if was_on_last { s.selected = screens_version_choices(s).len() - 1 }
+    // A refusal of a typed version stays.
+    if s.note == old_note { s.note = screens_list_note(s) }
+}
+
+pub fn screens_inspected(mut s: Screens, number: u64, move facts: RootFacts) {
+    if !screens_is_awaited(s, number) { return }
+    s.facts = move facts
+    let shown = screens_home_form(s.facts.root, s.home)
+    s.root.set_text(move shown)
+    screens_advance(mut s)
+}
+
+pub fn screens_refused(mut s: Screens, number: u64, move text: str) {
+    if !screens_is_awaited(s, number) { return }
+    s.awaited = .None
+    s.note = move text
+}
+
+pub fn screens_options(s: Screens) -> Options {
+    Options {
+        version: screens_exact_version(s),
+        root: .Some(s.facts.root.clone()),
+        set_default: s.set_default,
+        path_choice: if s.wants_path { .Edit } else { .Leave },
+        reinstall: s.wants_reinstall,
+        ..s.options.clone()
+    }
+}
+
+pub fn screens_rows(s: Screens) -> Vec<PanelRow> {
+    let location = screens_home_form(s.facts.root, s.home)
+    let default_answer: str = if s.set_default { "yes" } else { "no" }
+    let is_path_refused = screens_path_applies(s) && !s.wants_path
+    [
+        screens_version_row(s),
+        screens_row(s, .Root, "Location", location, s.facts.root != s.default_root),
+        screens_row(s, .SetDefault, "Make default", default_answer, !s.set_default),
+        screens_row(s, .AddPath, "Add to PATH", screens_path_value(s), is_path_refused),
+    ]
+}
+
+pub fn screens_menu(s: Screens) -> Vec<Choice> {
+    let is_nothing_to_do = !s.is_customized && screens_installed_against_latest(s) is .Some(false)
+    let first: Choice = if is_nothing_to_do { .Exit } else { .Proceed }
+    let choices: Vec<Choice> = [first, .Customize, .Cancel]
+    if screens_installed_against_latest(s) is .Some(false) { choices.push(.Reinstall) }
+    choices
+}
+
+pub fn screens_choice_label(s: Screens, choice: Choice) -> str {
+    match choice {
+        .Proceed => screens_proceed_label(s),
+        .Exit => "Nothing to do, exit",
+        .Customize => "Customize installation",
+        .Cancel => "Cancel installation",
+        .Reinstall => screens_reinstall_label(s),
+    }
+}
+
+pub fn screens_version_choices(s: Screens) -> Vec<str> {
+    let choices: Vec<str> = ["latest"]
+    if s.list is .Known { versions } {
+        for version in versions { choices.push(version.clone()) }
+    }
+    choices.push("Type a version")
+    choices
+}
+
+pub fn screens_home_form(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    let base = trim_root_tail(home)
+    if path == base { return "~" }
+    let below = "$base/"
+    if !path.starts_with(below) { return path.clone() }
+    "~/${path[below.len()..]}"
+}
+
+priv fn screens_exact_version(s: Screens) -> str {
+    if s.options.version == "latest" {
+        if s.latest is .Known { version } { return version.clone() }
+    }
+    s.options.version.clone()
+}
+
+/// Whether the latest version is newer than the installed one. `.None` unless the option is
+/// `latest` and both are known.
+priv fn screens_installed_against_latest(s: Screens) -> Option<bool> {
+    if s.options.version != "latest" { return .None }
+    let .Some(installed) = s.facts.installed else { return .None }
+    if s.latest is .Known { version } { return .Some(is_newer(version, installed)) }
+    .None
+}
+
+priv fn screens_proceed_label(s: Screens) -> str {
+    if s.is_customized { return "Proceed with installation" }
+    if screens_installed_against_latest(s) is .Some(true) {
+        return "Update to ${screens_exact_version(s)}"
+    }
+    for row in screens_rows(s) {
+        if row.is_changed { return "Proceed with installation" }
+    }
+    "Proceed with standard installation"
+}
+
+priv fn screens_reinstall_label(s: Screens) -> str {
+    let latest = screens_exact_version(s)
+    let installed = s.facts.installed.clone() ?? ""
+    if installed == latest { return "Reinstall $latest" }
+    "Install $latest"
+}
+
+priv fn screens_version_row(s: Screens) -> PanelRow {
+    let (value, short) = screens_version_text(s)
+    if s.options.repo != DEFAULT_REPO {
+        value = "$value from ${s.options.repo}"
+        short = "$short from ${s.options.repo}"
+    }
+    PanelRow {
+        label: "Version",
+        value,
+        short,
+        mark: screens_mark(s, .Version),
+        is_changed: s.options.version != "latest",
+    }
+}
+
+priv fn screens_version_text(s: Screens) -> (str, str) {
+    let chosen = s.options.version.clone()
+    let .Some(installed) = s.facts.installed else {
+        if chosen != "latest" { return (chosen.clone(), chosen) }
+        let text: str = match s.latest {
+            .Waiting => "latest (checking...)",
+            .Known(version) => "$version (latest)",
+            .Failed => "latest (could not check)",
+        }
+        return (text.clone(), text)
+    }
+    if chosen != "latest" {
+        if chosen == installed { return (chosen.clone(), chosen) }
+        return ("installed $installed → $chosen", "$installed → $chosen")
+    }
+    match s.latest {
+        .Waiting => ("installed $installed, checking for updates", "$installed, checking..."),
+        .Failed => ("installed $installed, latest unknown", "$installed, latest unknown"),
+        .Known(version) => screens_compared_text(installed, version),
+    }
+}
+
+priv fn screens_compared_text(installed: str, latest: str) -> (str, str) {
+    if is_newer(latest, installed) {
+        return ("installed $installed → latest $latest", "$installed → $latest")
+    }
+    if is_newer(installed, latest) {
+        return ("installed $installed, newer than latest $latest", "$installed, newer than $latest")
+    }
+    ("installed $installed, the latest version", "$installed (latest)")
+}
+
+priv fn screens_row(s: Screens, place: Place, label: str, value: str, is_changed: bool) -> PanelRow {
+    PanelRow {
+        label: label.clone(),
+        value: value.clone(),
+        short: value.clone(),
+        mark: screens_mark(s, place),
+        is_changed,
+    }
+}
+
+priv fn screens_mark(s: Screens, row: Place) -> Mark {
+    if s.place == .Summary || s.place == .Installing { return .None }
+    let current = screens_question_number(s.place)
+    let number = screens_question_number(row)
+    if number == current { return .Current }
+    if number < current { .Answered } else { .Pending }
+}
+
+priv fn screens_question_number(place: Place) -> u8 {
+    match place {
+        .Version => 1,
+        .Root => 2,
+        .SetDefault => 3,
+        .AddPath => 4,
+        .Summary | .Installing => 0,
+    }
+}
+
+/// Whether the PATH question has an effect.
+priv fn screens_path_applies(s: Screens) -> bool {
+    if !s.set_default || s.facts.on_path { return false }
+    if s.facts.startup is .PrintOnly { return false }
+    true
+}
+
+priv fn screens_path_value(s: Screens) -> str {
+    if !s.set_default || !s.wants_path { return "no" }
+    if s.facts.on_path { return "already on PATH" }
+    match s.facts.startup {
+        .PrintOnly { .. } => "by hand",
+        .Append { file, .. } => "yes (${screens_home_form(file, s.home)})",
+    }
+}
+
+priv fn screens_is_cancel_key(code: u32, mods: u8) -> bool {
+    code == terminal.KEY_ESCAPE || (code == 'q' && screens_is_plain(mods))
+}
+
+/// Letters and digits held with Ctrl or Alt are shortcuts, not choices.
+priv fn screens_is_plain(mods: u8) -> bool {
+    mods & (terminal.MOD_CTRL | terminal.MOD_ALT) == 0
+}
+
+priv fn screens_cancel(mut s: Screens) -> tui.Action {
+    s.code = .Some(130)
+    .Quit
+}
+
+/// Up and Down stop at the ends of a list of `count` rows.
+priv fn screens_move_mark(mut s: Screens, code: u32, count: u64) {
+    if code == terminal.KEY_UP && s.selected > 0 { s.selected -= 1 }
+    if code == terminal.KEY_DOWN && s.selected + 1 < count { s.selected += 1 }
+}
+
+priv fn screens_on_summary(mut s: Screens, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE { return screens_cancel(mut s) }
+    if !screens_is_plain(mods) { return .None }
+    if code == 'q' { return screens_cancel(mut s) }
+    let choices = screens_menu(s)
+    if code == terminal.KEY_ENTER { return screens_pick(mut s, choices[s.selected]) }
+    if code >= '1' && code <= '9' {
+        let row = (code - '1').to_u64()
+        if row >= choices.len() { return .None }
+        s.selected = row
+        return screens_pick(mut s, choices[row])
+    }
+    screens_move_mark(mut s, code, choices.len())
+    .Redraw
+}
+
+priv fn screens_pick(mut s: Screens, choice: Choice) -> tui.Action {
+    match choice {
+        .Proceed => screens_start_install(mut s),
+        .Reinstall => {
+            s.wants_reinstall = true
+            screens_start_install(mut s)
+        },
+        .Customize => screens_open(mut s, if s.options.local is .None { .Version } else { .Root }),
+        .Exit => {
+            s.code = .Some(0)
+            return .Quit
+        },
+        .Cancel => return screens_cancel(mut s),
+    }
+    .Redraw
+}
+
+/// Shows a question with its stored answer, so that leaving one drops an unconfirmed edit.
+priv fn screens_open(mut s: Screens, place: Place) {
+    s.place = place
+    s.note = ""
+    s.awaited = .None
+    s.is_typing = false
+    match place {
+        .Version => screens_open_version(mut s),
+        .Root => {
+            let shown = screens_home_form(s.facts.root, s.home)
+            s.root.set_text(move shown)
+        },
+        .SetDefault => s.is_yes = s.set_default,
+        .AddPath => s.is_yes = s.wants_path,
+        .Summary => s.selected = 0,
+        .Installing => {},
+    }
+}
+
+priv fn screens_open_version(mut s: Screens) {
+    if s.list is .Unasked || s.list is .Failed {
+        s.list = .Waiting
+        s.request = .Some(.Versions)
+    }
+    s.note = screens_list_note(s)
+    let answer = s.options.version.clone()
+    let choices = screens_version_choices(s)
+    let marked: u64 = choices.len() - 1
+    let typed = answer.clone()
+    for i in 0..choices.len() - 1 {
+        if choices[i] == answer {
+            marked = i
+            typed = ""
+        }
+    }
+    s.selected = marked
+    s.typed.set_text(move typed)
+}
+
+priv fn screens_list_note(s: Screens) -> str {
+    match s.list {
+        .Waiting => "loading the list...",
+        .Failed => "could not load the list of versions; type one instead",
+        .Unasked | .Known { .. } => "",
+    }
+}
+
+priv fn screens_advance(mut s: Screens) {
+    let next: Place = match s.place {
+        .Version => .Root,
+        .Root => .SetDefault,
+        .SetDefault => if screens_path_applies(s) { .AddPath } else { .Summary },
+        .AddPath | .Summary | .Installing => .Summary,
+    }
+    if next == .Summary { s.is_customized = true }
+    screens_open(mut s, next)
+}
+
+priv fn screens_back(mut s: Screens) {
+    let previous: Place = match s.place {
+        .Root => if s.options.local is .None { .Version } else { .Summary },
+        .SetDefault => .Root,
+        .AddPath => .SetDefault,
+        .Version | .Summary | .Installing => .Summary,
+    }
+    screens_open(mut s, previous)
+}
+
+priv fn screens_on_version(mut s: Screens, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if s.is_typing { return screens_on_typed(mut s, code, mods, kind) }
+    if code == terminal.KEY_ESCAPE {
+        screens_back(mut s)
+        return .Redraw
+    }
+    if screens_is_cancel_key(code, mods) { return screens_cancel(mut s) }
+    let choices = screens_version_choices(s)
+    if code != terminal.KEY_ENTER {
+        screens_move_mark(mut s, code, choices.len())
+        return .Redraw
+    }
+    if s.selected + 1 == choices.len() {
+        s.is_typing = true
+        return .Redraw
+    }
+    s.options.version = choices[s.selected].clone()
+    screens_advance(mut s)
+    .Redraw
+}
+
+priv fn screens_on_typed(mut s: Screens, code: u32, mods: u8, kind: u8) -> tui.Action {
+    match s.typed.handle_key(tui.KeyEvent { code, mods, kind }) {
+        .Submit => screens_submit_version(mut s),
+        .Cancel => {
+            s.is_typing = false
+            s.note = screens_list_note(s)
+        },
+        .None | .Changed => {},
+    }
+    .Redraw
+}
+
+priv fn screens_submit_version(mut s: Screens) {
+    let checked = try check_version(s.typed.text())
+    match checked {
+        .Ok(version) => {
+            s.options.version = version.clone()
+            screens_advance(mut s)
+        },
+        .Err(cause) => s.note = message(.Release { cause: cause.clone() }),
+    }
+}
+
+priv fn screens_on_root(mut s: Screens, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if s.awaited is .Some(_) && code != terminal.KEY_ESCAPE { return .None }
+    match s.root.handle_key(tui.KeyEvent { code, mods, kind }) {
+        .Submit => screens_submit_root_text(mut s),
+        .Cancel => screens_back(mut s),
+        .None | .Changed => {},
+    }
+    .Redraw
+}
+
+/// No shell has seen the text, so `~` is expanded here.
+priv fn screens_submit_root_text(mut s: Screens) {
+    let text = s.root.text()
+    let asked: Option<str> = .None
+    if text.starts_with("~") {
+        if text != "~" && !text.starts_with("~/") {
+            s.note = "only ~/ is understood here"
+            return
+        }
+        if s.home.is_empty() {
+            s.note = message(.Root { cause: .HomeUnset })
+            return
+        }
+        asked = .Some("${s.home}${text[1..]}")
+    } else if !text.is_empty() {
+        asked = .Some(text.clone())
+    }
+    s.last_number += 1
+    s.awaited = .Some(s.last_number)
+    s.note = "checking..."
+    let options = screens_options(s)
+    options.root = move asked
+    s.request = .Some(.Inspect { number: s.last_number, options: move options })
+}
+
+priv fn screens_is_awaited(s: Screens, number: u64) -> bool {
+    if s.place != .Root { return false }
+    if s.awaited is .Some(wanted) { return wanted == number }
+    false
+}
+
+priv fn screens_on_yes_no(mut s: Screens, code: u32, mods: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE {
+        screens_back(mut s)
+        return .Redraw
+    }
+    if screens_is_cancel_key(code, mods) { return screens_cancel(mut s) }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == ' ' {
+        s.is_yes = !s.is_yes
+    } else if code == terminal.KEY_ENTER {
+        if s.place == .SetDefault { s.set_default = s.is_yes } else { s.wants_path = s.is_yes }
+        screens_advance(mut s)
+    }
+    .Redraw
+}
+
+priv fn screens_paste_text(mut s: Screens, text: str) -> tui.Action {
+    if s.place == .Root && s.awaited is .None {
+        let _ = s.root.paste(text)
+        return .Redraw
+    }
+    if s.place == .Version && s.is_typing {
+        let _ = s.typed.paste(text)
+        return .Redraw
+    }
+    .None
+}
