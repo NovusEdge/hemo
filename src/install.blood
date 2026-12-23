@@ -1,0 +1,421 @@
+namespace installer
+
+@derive(Copy)
+pub struct Asking { is_interactive: bool }
+
+/// Checks the input in install.sh's order (root, repo, version, host) and writes nothing.
+/// `edit_startup` is true only for `--modify-path`; the caller sets it on a "yes".
+pub fn make_plan(options: Options, env: HostEnv, asking: Asking) -> InstallPlan needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let root = install_root(options.root, env.home)?
+    install_check_repo(options.repo)?
+    let version = if options.version == "latest" { "latest" } else { install_check_version(options.version)? }
+    let host = install_host()?
+    let bin = "${install_physical(root)?}/bin"
+    let may_edit = options.set_default
+        && (options.path_choice == .Edit || (options.path_choice == .Ask && asking.is_interactive))
+    let startup = if may_edit {
+        install_startup(env, host, bin)?
+    } else {
+        StartupEdit.PrintOnly { line: path_line(env.shell, bin), reason: "" }
+    }
+    InstallPlan {
+        version,
+        repo: options.repo.clone(),
+        root,
+        host,
+        local: options.local.clone(),
+        set_default: options.set_default,
+        skip_checks: options.skip_checks,
+        startup,
+        edit_startup: options.path_choice == .Edit,
+        env: env.clone(),
+    }
+}
+
+/// The prompt to show before `run_install`, or `.None` when no answer could change a file.
+pub fn path_question(plan: InstallPlan, options: Options, asking: Asking) -> Option<str> needs { std.sys.Fs } {
+    if options.path_choice != .Ask || !asking.is_interactive || !options.set_default { return .None }
+    let file = match plan.startup {
+        .Append { file, .. } => file.clone(),
+        .Whole { file, .. } => file.clone(),
+        .PrintOnly { .. } => return .None,
+    }
+    let bin = install_bin(plan.root)
+    if is_on_path(plan.env.path, bin) { return .None }
+    .Some("Add $bin to PATH in $file? [Y/n] ")
+}
+
+/// Runs the nine steps. The error comes back for `main` to print; a cancel marks no step as failed.
+pub fn run_install(plan: InstallPlan) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    let step: Step = .Resolve
+    try {
+        install_steps(plan, mut step)?
+        .None
+    } catch {
+        e => {
+            if !is_cancelled(e) { Reporter.emit(.Failed { step, error: e.clone() }) }
+            .Some(e)
+        }
+    }
+}
+
+priv fn install_steps(plan: InstallPlan, mut step: Step) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let version = install_resolve(plan, mut step)?
+    let suspects = install_check(plan, version, mut step)?
+    let root = plan.root.clone()
+    let target = "$root/toolchains/v$version"
+    if is_complete_toolchain(target) && is_from_repo(target, plan.repo) {
+        for s in [Step.Download, .Verify, .Unpack, .Smoke, .Publish] {
+            Reporter.emit(.Skipped { step: s, reason: "already installed" })
+        }
+        Reporter.emit(.Notice { line: "blood $version is already installed at $target" })
+    } else {
+        install_fresh(plan, version, suspects, mut step)?
+    }
+    if plan.set_default {
+        install_default(plan, version, mut step)?
+        install_path(plan, mut step)?
+    } else {
+        Reporter.emit(.Skipped { step: .SetDefault, reason: "--no-default" })
+        Reporter.emit(.Skipped { step: .Path, reason: "--no-default" })
+    }
+    install_closing_notes(plan)
+}
+
+/// Every step that runs starts here.
+priv fn install_begin(mut step: Step, next: Step) needs { std.tasks.Tasks, Reporter } fails { Error } {
+    install_checkpoint()?
+    step = next
+    Reporter.emit(.Started { step: next })
+}
+
+// The zero-length sleep is what lets a cancel stop the job between steps.
+priv fn install_checkpoint() needs { std.tasks.Tasks } fails { Error } {
+    try {
+        std.tasks.sleep(std.time.millis(0))?
+    } catch {
+        std.tasks.Cancelled {} => fail .Cancelled,
+    }
+}
+
+priv fn install_resolve(plan: InstallPlan, mut step: Step) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    install_begin(mut step, .Resolve)?
+    let asked = if plan.version == "latest" { install_latest(plan.repo, plan.env.entries)? } else { plan.version.clone() }
+    let version = install_check_version(asked)?
+    Reporter.emit(.Done { step: .Resolve })
+    version
+}
+
+/// The warnings, which a failed smoke test names as its likely causes.
+priv fn install_check(plan: InstallPlan, version: str, mut step: Step) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    if plan.skip_checks {
+        Reporter.emit(.Skipped { step: .Check, reason: "--skip-checks" })
+        return []
+    }
+    install_begin(mut step, .Check)?
+    let facts = probe_machine(plan.host, plan.env)
+    // A cancelled probe leaves facts unknown, which would be warned about as if they were missing.
+    install_checkpoint()?
+    let warnings = install_judge(facts, plan.host, version)?
+    for warning in warnings { Reporter.emit(.Warned { message: warning.clone() }) }
+    Reporter.emit(.Done { step: .Check })
+    warnings
+}
+
+priv fn install_fresh(plan: InstallPlan, version: str, suspects: [str], mut step: Step) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let name = archive_name(version, plan.host)
+    match plan.local {
+        .Some(local) => {
+            Reporter.emit(.Skipped { step: .Download, reason: "local archive" })
+            install_begin(mut step, .Verify)?
+            let fd = install_open(local.archive)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let digest = install_verify(fd, local.checksums, plan, version)?
+            install_begin(mut step, .Unpack)?
+            // Made only now: a bad checksum must leave nothing behind.
+            let work = install_scratch(plan.root, ".download-$version.")?
+            defer install_discard(work)
+            install_stage(plan, version, digest, fd, work, suspects, mut step)?
+        }
+        .None => {
+            install_begin(mut step, .Download)?
+            let work = install_scratch(plan.root, ".download-$version.")?
+            defer install_discard(work)
+            install_download(plan, version, work)?
+            Reporter.emit(.Done { step: .Download })
+            install_begin(mut step, .Verify)?
+            let fd = install_open("$work/$name")?
+            defer std.sys.Fs.close_quiet(move fd)
+            let digest = install_verify(fd, "$work/SHA256SUMS.txt", plan, version)?
+            install_begin(mut step, .Unpack)?
+            install_stage(plan, version, digest, fd, work, suspects, mut step)?
+        }
+    }
+}
+
+/// From the verified archive to the published toolchain. The caller has started `.Unpack`.
+priv fn install_stage(plan: InstallPlan, version: str, digest: str, fd: std.os.Fd, work: str, suspects: [str], mut step: Step) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let toolchains = "${plan.root}/toolchains"
+    let stage = install_scratch(plan.root, ".stage-$version.")?
+    defer install_discard(stage)
+    install_unpack(fd, archive_name(version, plan.host), stage)?
+    Reporter.emit(.Done { step: .Unpack })
+
+    install_begin(mut step, .Smoke)?
+    let run = SmokeRun { stage: install_physical(stage)?, version: version.clone(), work: install_physical(work)? }
+    install_smoke(run, plan.env.entries, suspects)?
+    Reporter.emit(.Done { step: .Smoke })
+
+    install_begin(mut step, .Publish)?
+    let staged = Stage { dir: stage.clone(), version: version.clone(), repo: plan.repo.clone(), digest: digest.clone() }
+    let published = install_publish(staged, toolchains)?
+    let target = "$toolchains/v$version"
+    let line = match published {
+        .Installed => "Installed blood $version to $target",
+        .AlreadyThere => "blood $version was installed concurrently at $target",
+    }
+    Reporter.emit(.Notice { line })
+    Reporter.emit(.Done { step: .Publish })
+}
+
+priv fn install_default(plan: InstallPlan, version: str, mut step: Step) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    install_begin(mut step, .SetDefault)?
+    let root = plan.root.clone()
+    try {
+        set_default(root, version)?
+    } catch {
+        e => fail .Default { cause: e },
+    }
+    Reporter.emit(.Notice { line: "Set default toolchain to $version ($root/bin/blood)" })
+    Reporter.emit(.Done { step: .SetDefault })
+}
+
+/// The toolchain is installed by now, so a startup file that cannot be edited only warns.
+priv fn install_path(plan: InstallPlan, mut step: Step) needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let bin = install_bin(plan.root)
+    if is_on_path(plan.env.path, bin) {
+        Reporter.emit(.Skipped { step: .Path, reason: "already on PATH" })
+        return
+    }
+    if !plan.edit_startup {
+        Reporter.emit(.Skipped { step: .Path, reason: "not changed" })
+        return
+    }
+    let file = match plan.startup {
+        .Append { file, .. } => file.clone(),
+        .Whole { file, .. } => file.clone(),
+        .PrintOnly { reason, .. } => {
+            if !reason.is_empty() { Reporter.emit(.Warned { message: reason.clone() }) }
+            Reporter.emit(.Skipped { step: .Path, reason: "add it by hand" })
+            return
+        }
+    }
+    install_begin(mut step, .Path)?
+    install_apply(plan.startup, bin, file)
+    Reporter.emit(.Done { step: .Path })
+}
+
+priv fn install_apply(edit: StartupEdit, bin: str, file: str) needs { std.sys.Fs, Reporter } {
+    try {
+        let applied = apply_startup_edit(edit, bin)?
+        if applied.changed { Reporter.emit(.Notice { line: "Added $bin to PATH in $file" }) }
+        if !applied.warning.is_empty() { Reporter.emit(.Warned { message: applied.warning.clone() }) }
+    } catch {
+        e => Reporter.emit(.Warned { message: message(.Shellrc { cause: e }) }),
+    }
+}
+
+/// install.sh:527-540, printed whether or not the steps before changed anything.
+priv fn install_closing_notes(plan: InstallPlan) needs { std.sys.Fs, Reporter } {
+    let root = plan.root.clone()
+    for note in shadow_notes(root, plan.env.home, plan.env.path) {
+        Reporter.emit(.Notice { line: note.clone() })
+    }
+    if plan.set_default && plan.env.home is .Some(home) && root != trim_root_tail("$home/.blood") {
+        Reporter.emit(.Notice { line: "Note: blood update manages only $$HOME/.blood; rerun this installer to update $root." })
+    }
+    if is_on_path(plan.env.path, install_bin(root)) { return }
+    let line = match plan.startup {
+        .Append { line, .. } => line.clone(),
+        .Whole { line, .. } => line.clone(),
+        .PrintOnly { line, .. } => line.clone(),
+    }
+    Reporter.emit(.Notice { line: "" })
+    Reporter.emit(.Notice { line: "Add Blood to your PATH:" })
+    Reporter.emit(.Notice { line: "  $line" })
+    Reporter.emit(.Notice { line: "Open a new terminal, or run the line above." })
+}
+
+/// What a PATH line names. A root that no longer resolves is used as written.
+priv fn install_bin(root: str) -> str needs { std.sys.Fs } {
+    let physical = (try physical_root(root)).ok() ?? root.clone()
+    "$physical/bin"
+}
+
+/// Only zsh is asked where its startup files are; nothing is shown while it answers.
+priv fn install_startup(env: HostEnv, host: Host, bin: str) -> StartupEdit needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let zsh_dir: Option<str> = .None
+    if env.shell == "zsh" || env.shell.ends_with("/zsh") {
+        provide { SilentReporter } { zsh_dir = zsh_dotdir(env) }
+        install_checkpoint()?
+    }
+    startup_edit(env, host, bin, zsh_dir)
+}
+
+priv fn install_root(given: Option<str>, home: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        resolve_root(given, home)?
+    } catch {
+        e => fail .Root { cause: e },
+    }
+}
+
+priv fn install_physical(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        physical_root(path)?
+    } catch {
+        e => fail .Root { cause: e },
+    }
+}
+
+priv fn install_check_repo(repo: str) fails { Error } {
+    try {
+        check_repo(repo)?
+    } catch {
+        e => fail .Release { cause: e },
+    }
+}
+
+priv fn install_check_version(text: str) -> str fails { Error } {
+    try {
+        check_version(text)?
+    } catch {
+        e => fail .Release { cause: e },
+    }
+}
+
+priv fn install_host() -> Host fails { Error } {
+    try {
+        host_for(std.os.target(), std.os.host_arch_raw())?
+    } catch {
+        e => fail .Release { cause: e },
+    }
+}
+
+priv fn install_latest(repo: str, env: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try {
+        latest_tag(repo, env)?
+    } catch {
+        e => fail .Fetch { cause: e },
+    }
+}
+
+priv fn install_judge(facts: MachineFacts, host: Host, version: str) -> Vec<str> fails { Error } {
+    try {
+        judge_machine(facts, host, version)?
+    } catch {
+        e => fail .Check { cause: e },
+    }
+}
+
+priv fn install_scratch(root: str, prefix: str) -> str needs { std.sys.Fs } fails { Error } {
+    let toolchains = "$root/toolchains"
+    install_make_dirs(toolchains)?
+    try {
+        create_private_dir(toolchains, prefix)?
+    } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn install_make_dirs(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}
+
+/// The job's outcome matters more than a leftover, so failing to remove one only warns. A stage
+/// that was published is no longer at `path`, which counts as removed.
+priv fn install_discard(path: str) needs { std.sys.Fs, Reporter } {
+    try {
+        remove_protected_tree(path)?
+    } catch {
+        TreeError.Io { detail } => Reporter.emit(.Warned { message: "could not remove a temporary directory: $detail" }),
+    }
+}
+
+priv fn install_download(plan: InstallPlan, version: str, work: str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let asset = Host.asset(plan.host)
+    let repo = plan.repo.clone()
+    Reporter.emit(.Notice { line: "Downloading blood $version ($asset) from $repo..." })
+    install_asset(Download { repo: repo.clone(), version: version.clone(), file: "SHA256SUMS.txt", dir: work.clone() }, plan.env.entries)?
+    install_asset(Download { repo, version: version.clone(), file: archive_name(version, plan.host), dir: work.clone() }, plan.env.entries)?
+}
+
+priv fn install_asset(d: Download, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try {
+        download_asset(d, env)?
+    } catch {
+        e => fail .Fetch { cause: e },
+    }
+}
+
+priv fn install_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try {
+        open_archive(path)?
+    } catch {
+        e => fail .Verify { cause: e },
+    }
+}
+
+/// The archive's digest, once the checksums file at `sums` agrees with it.
+priv fn install_verify(fd: std.os.Fd, sums: str, plan: InstallPlan, version: str) -> str needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let digest = install_matching_digest(fd, sums, version, plan.host)?
+    Reporter.emit(.Done { step: .Verify })
+    digest
+}
+
+priv fn install_matching_digest(fd: std.os.Fd, sums: str, version: str, host: Host) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let name = archive_name(version, host)
+    try {
+        let text = read_sums(sums)?
+        let .Some(expected) = listed_digest(text, name)? else {
+            fail VerifyError.NoHostArchive { version: version.clone(), host: Host.asset(host).clone() }
+        }
+        let got = sha256_of(fd)?
+        if got != expected {
+            fail VerifyError.Mismatch { name: name.clone(), got: got.clone(), expected: expected.clone() }
+        }
+        got
+    } catch {
+        e => fail .Verify { cause: e },
+    }
+}
+
+priv fn install_unpack(fd: std.os.Fd, name: str, stage: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    try {
+        unpack_archive(fd, name, stage, UnpackLimits {})?
+        prepare_stage(stage, name)?
+    } catch {
+        e => fail .Unpack { cause: e },
+    }
+}
+
+priv fn install_smoke(run: SmokeRun, entries: [str], suspects: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try {
+        smoke_test(run, entries, suspects)?
+    } catch {
+        e => fail .Smoke { cause: e },
+    }
+}
+
+priv fn install_publish(s: Stage, toolchains: str) -> Published needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try {
+        seal_stage(s)?
+        publish_stage(s, toolchains)?
+    } catch {
+        e => fail .Publish { cause: e },
+    }
+}
