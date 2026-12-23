@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Not BLOOD_VERSION: the installer under test reads that one.
+  BLOOD_VERSION_PIN: 0.0.19
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, host: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, host: linux-arm64 }
+          - { os: macos-15, host: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: blood
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION_PIN }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Blood at the pinned version
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$(cat UPSTREAM_REF)/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION_PIN"
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install the Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang musl-dev binutils tmux dash busybox shellcheck
+      - name: Install tmux
+        if: runner.os == 'macOS'
+        run: brew install tmux
+      - run: blood check
+      - run: blood lint
+      # A dev-profile test binary does not link on 0.0.19 once a test allocates.
+      - run: blood test --release
+      - run: tools/release-build.sh
+      - run: tests/upstream/run.sh build/pkg/blood-install
+      - run: tests/e2e/run.sh build/pkg/blood-install
+      - run: tests/shim_test.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-${{ matrix.host }}
+          path: build/dist/blood-install-${{ matrix.host }}.tar.gz
+          if-no-files-found: error
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      # From actionlint_1.7.12_checksums.txt on the release page.
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The shim is what users pipe into sh, so it is held to every severity. Upstream's test
+      # script is vendored unmodified, and tests/e2e/lib.sh is checked through its callers (-x).
+      - name: shellcheck
+        run: |
+          shellcheck shim/install.sh
+          git ls-files -z -- '*.sh' ':!tests/upstream/install_sh_test.sh' ':!tests/e2e/lib.sh' |
+            xargs -0 shellcheck -x --severity=warning
+      - name: actionlint
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
