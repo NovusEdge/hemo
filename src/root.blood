@@ -1,0 +1,115 @@
+namespace installer
+
+/// install.sh:264-277.
+pub fn trim_root_tail(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0 {
+        let head: view str = path[0..end]
+        if head == "/" || head == "." { break }
+        if head.ends_with("/") { end -= 1 }
+        else if head.ends_with("/.") { end -= 2 }
+        else { break }
+    }
+    if end == 0 { return "/" }
+    path[0..end].clone()
+}
+
+/// The toolchain root as install.sh prints it: normalised, not resolved (install.sh:305-372).
+pub fn resolve_root(given: Option<str>, home: Option<str>) -> str needs { std.sys.Fs } fails { RootError } {
+    let root = trim_root_tail(root_requested(given, home)?)
+    if root == "/" { fail RootError.IsFilesystemRoot }
+    if root_is_symlink(root) { fail RootError.IsSymlink { root: root.clone() } }
+    if root.ends_with("/..") && root_climbs_back_to_symlink(root) {
+        fail RootError.IsSymlink { root: root.clone() }
+    }
+    if root_is_dir(root) {
+        if physical_root(root)? == "/" { fail RootError.IsFilesystemRoot }
+    } else {
+        root_require_climbed_dir(root)?
+    }
+    root_require_real_subdir(root, "toolchains")?
+    root_require_real_subdir(root, "bin")?
+    root
+}
+
+/// `root` with symlinks and `..` resolved. Components that do not exist yet are kept.
+pub fn physical_root(root: str) -> str needs { std.sys.Fs } fails { RootError } {
+    try {
+        trim_root_tail(std.sys.Fs.resolve(root)?)
+    } catch {
+        std.sys.IoError { .. } => fail RootError.Unresolvable { root: root.clone() },
+    }
+}
+
+/// An empty value counts as unset, as with `-z` in install.sh.
+priv fn root_requested(given: Option<str>, home: Option<str>) -> str fails { RootError } {
+    let asked = given ?? ""
+    let root = if asked.is_empty() {
+        let home_dir = home ?? ""
+        if home_dir.is_empty() { fail RootError.HomeUnset }
+        "$home_dir/.blood"
+    } else {
+        asked.clone()
+    }
+    if root.contains("\n") { fail RootError.HasNewline }
+    // So that no later command reads the root as an option.
+    if root.starts_with("-") { return "./$root" }
+    root
+}
+
+priv fn root_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+/// `[ -d path ]`: true through a symlink.
+priv fn root_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// `path` without its last component; `.` for a bare name.
+priv fn root_parent(path: str) -> str {
+    let cut: Option<u64> = .None
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = .Some(i) } }
+    match cut {
+        .Some(at) => trim_root_tail(path[0..at]),
+        .None => ".",
+    }
+}
+
+priv fn root_ends_in_climb(path: str) -> bool {
+    path == ".." || path.ends_with("/..")
+}
+
+/// install.sh:319-346. `link/sub/..` names `link` again, so each `..` cancels one component to
+/// its left. The walk stops at a symlink it would cancel, because `..` there leaves the target.
+priv fn root_climbs_back_to_symlink(root: str) -> bool needs { std.sys.Fs } {
+    let rest = root.clone()
+    let climbs: u64 = 0
+    loop {
+        if rest.ends_with("/..") {
+            climbs += 1
+            rest = trim_root_tail(rest[0..rest.len() - 3])
+            continue
+        }
+        if rest == "/" || rest == "." || rest == ".." || climbs == 0 || root_is_symlink(rest) { break }
+        climbs -= 1
+        rest = root_parent(rest)
+    }
+    climbs == 0 && root_is_symlink(rest)
+}
+
+/// For a root that is not there yet: whatever its last `..` climbs out of must already be a
+/// directory, and it may not end in `..` (install.sh:351-370).
+priv fn root_require_climbed_dir(root: str) needs { std.sys.Fs } fails { RootError } {
+    // Whole components only: `v1..v2` is a name.
+    if !"/$root/".contains("/../") { return }
+    if root_ends_in_climb(root) { fail RootError.ParentMissing { root: root.clone() } }
+    let prefix = root.clone()
+    while !root_ends_in_climb(prefix) { prefix = root_parent(prefix) }
+    if !root_is_dir(prefix) { fail RootError.ParentMissing { root: root.clone() } }
+}
+
+priv fn root_require_real_subdir(root: str, name: str) needs { std.sys.Fs } fails { RootError } {
+    let path = "$root/$name"
+    if root_is_symlink(path) { fail RootError.SubdirIsSymlink { path: path.clone() } }
+}
