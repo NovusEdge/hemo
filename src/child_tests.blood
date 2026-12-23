@@ -1,0 +1,76 @@
+namespace installer
+
+priv fn child_sh(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+test "output and exit status come back" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = run_child(child_sh("echo out; echo err >&2; exit 3"), ChildRun {})?
+        assert out.stdout == "out\n" && out.stderr == "err\n" && exit_number(out.status) == 3
+        let killed = run_child(child_sh("kill -TERM $$$$"), ChildRun {})?
+        assert exit_number(killed.status) == 143
+    }
+}
+
+test "a child that writes more than a pipe holds does not stall" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = run_child(child_sh("head -c 1000000 /dev/zero | tr '\\0' x"), ChildRun {})?
+        assert out.stdout.len() == 1_000_000
+    }
+}
+
+priv fn child_failure(cmd: std.sys.Command, run: ChildRun) -> Option<ChildError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    try {
+        let _ = run_child(cmd, run)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "a missing program and a slow one are told apart" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let missing = child_failure(std.sys.command("no-such-program-here"), ChildRun {})
+        assert missing is .Some(.NotFound { .. })
+        let slow = child_failure(child_sh("sleep 30"), ChildRun { limit_ms: .Some(300) })
+        assert slow is .Some(.TimedOut { .. })
+    }
+}
+
+// The cancel test is about real processes, so it waits in real time.
+priv fn child_pause(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms))
+}
+
+priv fn child_wait_silently(script: str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    provide { SilentReporter } { let _ = try run_child(child_sh(script), ChildRun {}) }
+}
+
+test "a cancel kills the child and everything it started" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("child")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mark = dir.join("mark")?
+        let started = std.perf.now_ns()
+        scope {
+            let job = fork { child_wait_silently("(sleep 2; touch '$mark') & wait") }
+            child_pause(300)
+            std.tasks.Task.cancel(move job)
+        }
+        assert std.perf.now_ns() - started < 1_500_000_000
+        child_pause(2500)
+        assert !std.sys.Fs.exists(mark)?
+    }
+}
+
+test "the length is read from the last response, not from a redirect" {
+    let two = "HTTP/1.1 302 Found\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\nContent-Length: 125343511\r\n\r\n"
+    assert content_length(two) is .Some(n) && n == 125_343_511
+    assert content_length("HTTP/1.1 302 Found\r\ncontent-length: 5\r\n\r\nHTTP/2 200\r\nserver: x\r\n\r\n") is .None
+    assert content_length("HTTP/2 200\r\ncontent-length: many\r\n\r\n") is .None
+    assert content_length("") is .None
+}
