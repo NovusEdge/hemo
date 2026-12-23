@@ -191,6 +191,7 @@ net customize 0.0.99; open customize 80x24 ""; root="$dir/home/other"
 summary; keys 2
 question "Which version?"; shows "    0.0.98"; keys Down Down Enter
 question "Where should it go?" C-u
+# shellcheck disable=SC2088 # the tilde is typed into the field; hemo expands it, not the shell
 keys -l '~/otherq'; shows "│ ~/otherq "; caret 10
 keys BSpace; caret 9; keys Enter
 question "Make it the default toolchain?" Enter
@@ -214,6 +215,7 @@ summary; keys 2
 question "Which version?" Enter
 question "Where should it go?" C-u
 keys -l '/'; keys Enter; shows "must not be '/'"
+# shellcheck disable=SC2088
 keys C-u; keys -l '~/ok'; keys Enter
 accept_rest; keys Enter; finished 0 "$root"
 default_is "$root" 0.0.99
