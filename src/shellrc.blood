@@ -1,0 +1,163 @@
+namespace installer
+
+pub struct Applied { changed: bool, warning: str }
+
+const SHELLRC_MARKER: str = "# blood-install: "
+
+/// The line that puts `bin` on PATH. A directory that is not safe to write to a file comes back
+/// single-quoted, so the printed line can still be pasted.
+pub fn path_line(shell: str, bin: str) -> str {
+    let dir = shellrc_word(bin)
+    if shellrc_shell_name(shell) == "fish" { return "fish_add_path -g $dir" }
+    if shellrc_is_plain(bin) { return "export PATH=\"$bin:$$PATH\"" }
+    "export PATH=$dir:\"$$PATH\""
+}
+
+/// `zsh_dir` is the directory zsh reads `.zshrc` from, when it is known.
+pub fn startup_edit(env: HostEnv, host: Host, bin: str, zsh_dir: Option<str>) -> StartupEdit needs { std.sys.Fs } {
+    let line = path_line(env.shell, bin)
+    let shell = shellrc_shell_name(env.shell)
+    let known = shell == "bash" || shell == "zsh" || shell == "fish"
+    let home = env.home.clone() ?? ""
+    if !known || home.is_empty() { return .PrintOnly { line: line, reason: "" } }
+    if !shellrc_is_plain(bin) {
+        return .PrintOnly { line: line, reason: "$bin has characters that are not safe in a startup file" }
+    }
+    if shell == "fish" {
+        let config = shellrc_dir_or(env.xdg_config_home, "$home/.config")
+        return .Whole { file: "$config/fish/conf.d/blood.fish", line: line }
+    }
+    if shell == "zsh" {
+        let dir = shellrc_dir_or(zsh_dir, home)
+        return .Append { file: "$dir/.zshrc", line: line }
+    }
+    .Append { file: shellrc_bash_file(home, host), line: line }
+}
+
+/// Whether some entry of `path` names the directory `bin`, directly or through symlinks.
+pub fn is_on_path(path: str, bin: str) -> bool needs { std.sys.Fs } {
+    let physical_bin = shellrc_resolved(bin)
+    for entry in path.split(":") {
+        if entry.is_empty() { continue }
+        if entry == bin || shellrc_resolved(entry) == physical_bin { return true }
+    }
+    false
+}
+
+/// Adds the edit's line unless the file already holds it.
+pub fn apply_startup_edit(edit: StartupEdit, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
+    match edit {
+        .Append { file, line } => shellrc_append(file, line, bin)?,
+        .Whole { file, line } => shellrc_write_whole(file, line, bin)?,
+        .PrintOnly { .. } => Applied { changed: false, warning: "" },
+    }
+}
+
+priv fn shellrc_append(file: str, line: str, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
+    let text = shellrc_read(file)?
+    if shellrc_has_line(text, line) { return Applied { changed: false, warning: "" } }
+    let separator: str = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    shellrc_write(file, .Append, "$separator$SHELLRC_MARKER$bin\n$line\n")?
+    Applied { changed: true, warning: shellrc_other_block(text, file, bin) }
+}
+
+priv fn shellrc_write_whole(file: str, line: str, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
+    if shellrc_has_line(shellrc_read(file)?, line) { return Applied { changed: false, warning: "" } }
+    shellrc_make_parent(file)?
+    shellrc_write(file, .Truncate, "$SHELLRC_MARKER$bin\n$line\n")?
+    Applied { changed: true, warning: "" }
+}
+
+/// A missing file reads as empty. Lossy, because a startup file need not be UTF-8 and the text is
+/// only searched: the file itself is appended to, never rewritten from it.
+priv fn shellrc_read(file: str) -> str needs { std.sys.Fs } fails { ShellrcError } {
+    try {
+        let bytes = std.sys.Fs.read(file)?
+        std.text.from_utf8_lossy(bytes)
+    } catch {
+        e => {
+            if e.kind is .NotFound { return "" }
+            fail ShellrcError.Unwritable { path: file.clone(), detail: e.kind.message() }
+        },
+    }
+}
+
+/// One `write_all`, so a marker never lands without its line.
+priv fn shellrc_write(file: str, how: std.sys.OpenHow, text: str)
+    needs { std.sys.Fs }
+    fails { ShellrcError }
+{
+    try {
+        let fd = std.sys.Fs.open(file, how)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    } catch {
+        e => fail ShellrcError.Unwritable { path: file.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn shellrc_make_parent(file: str) needs { std.sys.Fs } fails { ShellrcError } {
+    let parent = std.path.parent(file) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        e => fail ShellrcError.Unwritable { path: file.clone(), detail: e.kind.message() },
+    }
+}
+
+priv fn shellrc_has_line(text: str, line: str) -> bool {
+    for existing in text.lines() {
+        if existing == line { return true }
+    }
+    false
+}
+
+priv fn shellrc_other_block(text: str, file: str, bin: str) -> str {
+    for existing in text.lines() {
+        if !existing.starts_with(SHELLRC_MARKER) { continue }
+        let other: view str = existing[SHELLRC_MARKER.len()..]
+        if other != bin { return "$file already adds $other to PATH" }
+    }
+    ""
+}
+
+/// macOS terminals start login shells, and bash reads only the first of these that exists.
+priv fn shellrc_bash_file(home: str, host: Host) -> str needs { std.sys.Fs } {
+    if host != .MacArm64 { return "$home/.bashrc" }
+    for name in [".bash_profile", ".bash_login", ".profile"] {
+        let file = "$home/$name"
+        if (try std.sys.Fs.exists(file)).ok() ?? false { return file }
+    }
+    "$home/.bash_profile"
+}
+
+priv fn shellrc_resolved(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+}
+
+priv fn shellrc_dir_or(dir: Option<str>, fallback: str) -> str {
+    let chosen = dir.clone() ?? ""
+    if chosen.is_empty() { return fallback.clone() }
+    chosen
+}
+
+priv fn shellrc_shell_name(shell: str) -> str {
+    let name = ""
+    for part in shell.split("/") { name = part.clone() }
+    name
+}
+
+priv fn shellrc_word(path: str) -> str {
+    if shellrc_is_plain(path) { return path.clone() }
+    let escaped = path.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn shellrc_is_plain(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && c != '_' && c != '.' && c != '/' && c != '+' && c != '@' && c != '-' { return false }
+    }
+    !path.is_empty()
+}

@@ -1,0 +1,115 @@
+namespace installer
+
+priv fn shellrc_env(home: str, shell: str) -> HostEnv {
+    HostEnv { home: .Some(home.clone()), path: "/usr/bin:/bin", shell: shell.clone(), blood_cc: .None, xdg_config_home: .None, entries: [] }
+}
+
+priv fn shellrc_file(edit: StartupEdit) -> str {
+    match edit {
+        .Append { file, .. } => file.clone(),
+        .Whole { file, .. } => file.clone(),
+        .PrintOnly { .. } => "",
+    }
+}
+
+test "each shell gets its own file and line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = dir.path().clone()
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/bash"), .LinuxX64, "/r/bin", .None)) == "$h/.bashrc"
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/zsh"), .LinuxX64, "/r/bin", .None)) == "$h/.zshrc"
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/zsh"), .MacArm64, "/r/bin", .Some("/z"))) == "/z/.zshrc"
+        assert shellrc_file(startup_edit(shellrc_env(h, "/usr/bin/fish"), .LinuxX64, "/r/bin", .None)) == "$h/.config/fish/conf.d/blood.fish"
+        assert startup_edit(shellrc_env(h, "/bin/tcsh"), .LinuxX64, "/r/bin", .None) is .PrintOnly { .. }
+        assert path_line("/bin/bash", "/r/bin") == "export PATH=\"/r/bin:$$PATH\""
+        assert path_line("/usr/bin/fish", "/r/bin") == "fish_add_path -g /r/bin"
+    }
+}
+
+test "bash on macOS uses the login file that exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = dir.path().clone()
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/bash"), .MacArm64, "/r/bin", .None)) == "$h/.bash_profile"
+        std.sys.write_text("$h/.profile", "")?
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/bash"), .MacArm64, "/r/bin", .None)) == "$h/.profile"
+        std.sys.write_text("$h/.bash_login", "")?
+        assert shellrc_file(startup_edit(shellrc_env(h, "/bin/bash"), .MacArm64, "/r/bin", .None)) == "$h/.bash_login"
+    }
+}
+
+test "a directory with unusual characters is never written to a file, and its line can be pasted" {
+    provide { std.sys.Host } {
+        for bin in ["/home/a b/bin", "/home/é/bin", "/home/$$x/bin", "/home/`x`/bin", "/home/\"q/bin"] {
+            assert startup_edit(shellrc_env("/h", "/bin/bash"), .LinuxX64, bin, .None) is .PrintOnly { reason, .. } && !reason.is_empty()
+        }
+        assert path_line("/bin/bash", "/home/a b/bin") == "export PATH='/home/a b/bin':\"$$PATH\""
+        assert path_line("/bin/bash", "/home/it's/bin") == "export PATH='/home/it'\\''s/bin':\"$$PATH\""
+        assert path_line("/usr/bin/fish", "/home/a b/bin") == "fish_add_path -g '/home/a b/bin'"
+    }
+}
+
+test "the edit is one marked block, added once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rc = dir.join(".bashrc")?
+        std.sys.write_text(rc, "alias ll=ls")?
+        let edit: StartupEdit = .Append { file: rc.clone(), line: path_line("/bin/bash", "/r/bin") }
+        assert apply_startup_edit(edit, "/r/bin")?.changed
+        let once = std.sys.Fs.read_text(rc)?
+        assert once == "alias ll=ls\n# blood-install: /r/bin\nexport PATH=\"/r/bin:$$PATH\"\n"
+        assert !apply_startup_edit(edit, "/r/bin")?.changed
+        assert std.sys.Fs.read_text(rc)? == once
+    }
+}
+
+test "a block for another root is reported and the new line still added" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rc = dir.join(".bashrc")?
+        std.sys.write_text(rc, "# blood-install: /old/bin\nexport PATH=\"/old/bin:$$PATH\"\n")?
+        let done = apply_startup_edit(.Append { file: rc.clone(), line: path_line("/bin/bash", "/r/bin") }, "/r/bin")?
+        assert done.changed && done.warning.contains("/old/bin")
+        assert std.sys.Fs.read_text(rc)?.contains("/r/bin:")
+    }
+}
+
+test "a startup file that is a symlink stays one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.write_text("$t/dotfiles", "")?
+        std.sys.Fs.symlink("$t/dotfiles", "$t/.bashrc")?
+        assert apply_startup_edit(.Append { file: "$t/.bashrc", line: "export X=1" }, "/r/bin")?.changed
+        assert std.sys.Fs.stat("$t/.bashrc")?.kind is .Symlink
+        assert std.sys.Fs.read_text("$t/dotfiles")?.contains("export X=1")
+    }
+}
+
+test "a file that cannot be opened is an error that names it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rc = dir.join("d")?
+        std.sys.Fs.make_dir_all(rc)?
+        let named = try { let _ = apply_startup_edit(.Append { file: rc.clone(), line: "x" }, "/r/bin")?; "" } catch { ShellrcError.Unwritable { path, .. } => path, ShellrcError.Io { detail } => detail.clone() }
+        assert named == rc
+    }
+}
+
+test "a PATH entry counts when it resolves to the same directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/r/bin")?
+        std.sys.Fs.symlink("$t/r", "$t/link")?
+        assert is_on_path("/usr/bin:$t/r/bin", "$t/r/bin") && is_on_path("$t/link/bin", "$t/r/bin")
+        assert !is_on_path("/usr/bin::", "$t/r/bin")
+    }
+}
