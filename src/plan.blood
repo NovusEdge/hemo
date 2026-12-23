@@ -76,8 +76,6 @@ pub struct HostEnv {
 pub enum StartupEdit {
     /// Append `line` to `file`, which may not exist yet.
     Append { file: str, line: str }
-    /// Write `file` whole, holding only `line`.
-    Whole { file: str, line: str }
     /// No file is edited; the user gets `line`, and `reason` when it is not empty.
     PrintOnly { line: str, reason: str }
 }

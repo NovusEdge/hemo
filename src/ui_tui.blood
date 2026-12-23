@@ -48,6 +48,8 @@ priv enum TuiStep {
 
 pub struct Screen {
     /// The exit status; `tui.run` returns 0 on every cancel, so it has to be read from here.
+    /// It starts as a cancel because the runtime can quit on a Ctrl-C that `on_event` does not
+    /// recognise (a non-Latin layout under the kitty protocol).
     pub code: u8
     pub notices: Vec<str>
     pub warnings: Vec<str>
@@ -62,7 +64,7 @@ pub struct Screen {
 pub fn Screen.new() -> Screen {
     let steps: Vec<TuiStep> = []
     for _ in STEPS { steps.push(.Waiting) }
-    Screen { code: 0, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "" }
+    Screen { code: 130, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "" }
 }
 
 priv fn tui_set_step(mut s: Screen, step: Step, move state: TuiStep) {

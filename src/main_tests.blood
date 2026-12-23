@@ -23,6 +23,13 @@ test "a signal's exit status is 128 plus its number" {
     assert main_signal_code(.Term) == 143
 }
 
+test "an error is printed without escape sequences" {
+    provide { std.sys.Stdio.Capture } {
+        assert main_fail(.Io { detail: "bad \u{1b}[2Jtag\nsecond line" }) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "blood-install: bad tag\nsecond line\n"
+    }
+}
+
 test "a job result carries its exit status" {
     assert main_shown(.None).code == 0
     assert main_shown(.Some(.Io { detail: "disk full" })).code == 1

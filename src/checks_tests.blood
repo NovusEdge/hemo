@@ -121,12 +121,18 @@ test "the probes read this machine and the compiler named by BLOOD_CC" {
         let t = dir.path().clone()
         checks_script("$t/cc", "echo 'clang version 17.0.6'")?
         checks_script("$t/gcc", "echo 'gcc (GCC) 14.2'")?
-        let facts = probe_machine(.LinuxX64, checks_env(t, "sh", "$t/cc", "LANG=C"))
-        assert facts.libc == .Glibc
-        assert facts.glibc is .Some(glibc) && glibc.starts_with("2.")
-        assert facts.cpu_flags is .Some(flags) && !flags.is_empty()
-        assert facts.compiler is .Some(found) && found == "17.0.6"
-        assert probe_machine(.LinuxX64, checks_env(t, "sh", "$t/gcc", "LANG=C")).compiler is .Some(unread) && unread == ""
-        assert probe_machine(.LinuxX64, checks_env(t, "sh", "$t/missing", "LANG=C")).compiler is .None
+        let host = host_for(std.os.target(), std.os.host_arch_raw())?
+        let facts = probe_machine(host, checks_env(t, "sh", "$t/cc", "LANG=C"))
+        // macOS has no glibc or /proc/cpuinfo, and its compiler is never probed.
+        if host == .MacArm64 {
+            assert facts.libc == .Unknown && facts.compiler is .None
+        } else {
+            assert facts.libc == .Glibc
+            assert facts.glibc is .Some(glibc) && glibc.starts_with("2.")
+            assert facts.cpu_flags is .Some(flags) && !flags.is_empty()
+            assert facts.compiler is .Some(found) && found == "17.0.6"
+            assert probe_machine(host, checks_env(t, "sh", "$t/gcc", "LANG=C")).compiler is .Some(unread) && unread == ""
+            assert probe_machine(host, checks_env(t, "sh", "$t/missing", "LANG=C")).compiler is .None
+        }
     }
 }

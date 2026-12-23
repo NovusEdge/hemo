@@ -24,7 +24,9 @@ priv struct Shown { code: u8, error: Option<Error> }
 
 priv fn main_fail(e: Error) -> u8 needs { std.sys.Stdio } {
     let text = message(e)
-    std.sys.Stdio.eprintln("blood-install: $text")
+    // Can carry bytes from a GitHub reply or curl's stderr, escape sequences included.
+    let shown = terminal.sanitize(text)
+    std.sys.Stdio.eprintln("blood-install: $shown")
     exit_code(e)
 }
 
@@ -284,7 +286,7 @@ priv fn main_run_tui(move plan: InstallPlan, w: std.sys.SignalWatcher, cols: u16
     }
     let shown = Shown { code: screen.code, error: .None }
     if status != 0 {
-        shown = main_shown(.Some(.Io { detail: "the terminal display could not start; use --plain" }))
+        shown = main_shown(.Some(.Io { detail: "the terminal display failed; use --plain" }))
     } else if shown.code == 1 {
         if done.try_recv() is .Ok(result) { shown.error = result }
     }

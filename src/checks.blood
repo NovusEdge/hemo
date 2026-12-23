@@ -227,7 +227,7 @@ priv fn checks_stdout(program: str, arg: str, env: HostEnv, script: str = "") ->
     let cmd = checks_command(program, arg, env)
     if !script.is_empty() { std.sys.arg(mut cmd, script) }
     try {
-        let out = run_child(cmd,ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
+        let out = run_child(cmd, ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
         if exit_number(out.status) == 0 { .Some(out.stdout.clone()) } else { .None }
     } catch {
         ChildError.NotFound { .. } => .None,
@@ -242,7 +242,7 @@ priv fn checks_compiler(env: HostEnv) -> Option<str> needs { std.sys.Process, st
     let program = env.blood_cc.clone() ?? "clang"
     let cmd = checks_command(program, "--version", env)
     try {
-        let out = run_child(cmd,ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
+        let out = run_child(cmd, ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
         if exit_number(out.status) != 0 { return .Some("") }
         .Some(checks_clang_version(out.stdout) ?? "")
     } catch {

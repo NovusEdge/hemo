@@ -37,7 +37,6 @@ pub fn path_question(plan: InstallPlan, options: Options, asking: Asking) -> Opt
     if options.path_choice != .Ask || !asking.is_interactive || !options.set_default { return .None }
     let file = match plan.startup {
         .Append { file, .. } => file.clone(),
-        .Whole { file, .. } => file.clone(),
         .PrintOnly { .. } => return .None,
     }
     let bin = install_bin(plan.root)
@@ -203,7 +202,6 @@ priv fn install_path(plan: InstallPlan, mut step: Step) needs { std.sys.Fs, std.
     }
     let file = match plan.startup {
         .Append { file, .. } => file.clone(),
-        .Whole { file, .. } => file.clone(),
         .PrintOnly { reason, .. } => {
             if !reason.is_empty() { Reporter.emit(.Warned { message: reason.clone() }) }
             Reporter.emit(.Skipped { step: .Path, reason: "add it by hand" })
@@ -237,7 +235,6 @@ priv fn install_closing_notes(plan: InstallPlan) needs { std.sys.Fs, Reporter } 
     if is_on_path(plan.env.path, install_bin(root)) { return }
     let line = match plan.startup {
         .Append { line, .. } => line.clone(),
-        .Whole { line, .. } => line.clone(),
         .PrintOnly { line, .. } => line.clone(),
     }
     Reporter.emit(.Notice { line: "" })

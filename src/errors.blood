@@ -102,7 +102,6 @@ pub enum DefaultError {
 
 pub enum ShellrcError {
     Unwritable { path: str, detail: str }
-    Io { detail: str }
 }
 
 pub enum Error {
@@ -111,7 +110,6 @@ pub enum Error {
     Release { cause: ReleaseError }
     Fetch { cause: FetchError }
     Verify { cause: VerifyError }
-    Lock { cause: LockError }
     Check { cause: CheckError }
     Unpack { cause: UnpackError }
     Smoke { cause: SmokeError }
@@ -129,7 +127,6 @@ pub fn message(e: Error) -> str {
         .Release(cause) => errors_release_text(cause),
         .Fetch(cause) => errors_fetch_text(cause),
         .Verify(cause) => errors_verify_text(cause),
-        .Lock(cause) => errors_lock_text(cause),
         .Check(cause) => errors_check_text(cause),
         .Unpack(cause) => errors_unpack_text(cause),
         .Smoke(cause) => errors_smoke_text(cause),
@@ -144,7 +141,7 @@ pub fn message(e: Error) -> str {
 pub fn is_cancelled(e: Error) -> bool {
     match e {
         .Cancelled => true,
-        .Fetch(.Cancelled) | .Verify(.Cancelled) | .Lock(.Cancelled) => true,
+        .Fetch(.Cancelled) | .Verify(.Cancelled) => true,
         .Unpack(.Cancelled) | .Smoke(.Cancelled) => true,
         .Publish(.Lock(.Cancelled)) | .Default(.Lock(.Cancelled)) => true,
         _ => false,
@@ -190,15 +187,6 @@ priv fn errors_release_text(e: ReleaseError) -> str {
     }
 }
 
-priv fn errors_child_text(e: ChildError) -> str {
-    match e {
-        .NotFound(program) => "$program was not found on PATH",
-        .TimedOut(program) => "$program did not finish in time",
-        .Io(detail) => detail.clone(),
-        .Cancelled => "cancelled",
-    }
-}
-
 priv fn errors_fetch_text(e: FetchError) -> str {
     match e {
         .CurlMissing => "curl was not found on PATH; install curl, or download the release and pass --archive FILE --checksums FILE",
@@ -228,12 +216,6 @@ priv fn errors_verify_text(e: VerifyError) -> str {
         .ArchiveTooLarge(path) => "archive is larger than 512 MiB: $path",
         .Io(detail) => detail.clone(),
         .Cancelled => "cancelled",
-    }
-}
-
-priv fn errors_tree_text(e: TreeError) -> str {
-    match e {
-        .Io(detail) => detail.clone(),
     }
 }
 
@@ -302,6 +284,5 @@ priv fn errors_default_text(e: DefaultError) -> str {
 priv fn errors_shellrc_text(e: ShellrcError) -> str {
     match e {
         .Unwritable { path, detail } => "could not edit $path: $detail",
-        .Io(detail) => detail.clone(),
     }
 }

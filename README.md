@@ -40,7 +40,7 @@ It adds `~/.blood/bin` to `PATH` with a block in one startup file, marked `# blo
 | zsh | `.zshrc` in `$ZDOTDIR`, else in `~` |
 | fish | `~/.config/fish/conf.d/blood.fish` (under `$XDG_CONFIG_HOME` if set) |
 
-It asks before editing the file, and Enter means yes. With no terminal and no `--modify-path`, nothing is edited.
+It asks before editing the file, and Enter, `y` and `yes` mean yes. With no terminal and no `--modify-path`, nothing is edited.
 For other shells, or a path with characters outside `A-Za-z0-9_./+@-`, it prints the line for you to add.
 
 ## Options
@@ -84,7 +84,7 @@ When you install a newer Blood, they only warn, and the installed `blood --versi
 
 ## What is verified
 
-- The install script holds the SHA-256 of the installer binary for its release, and checks it before running it.
+- The install script holds the SHA-256 of the installer's release archive, and checks it before unpacking and running it.
 - The toolchain archive is checked against the release's `SHA256SUMS.txt` before it is unpacked.
   That file arrives over the same connection as the archive, so it detects a damaged download
   and does not protect against someone who can replace both.

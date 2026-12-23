@@ -50,6 +50,12 @@ test "messages that end the display leave their code behind" {
     assert on_event(mut k, ctrl_c, []) is .Quit && k.code == 130
 }
 
+test "a display that ends without a result is a cancel" {
+    assert Screen.new().code == 130
+    let s = Screen.new()
+    assert update(mut s, .Finished { code: 0 }) is .Quit && s.code == 0
+}
+
 test "notices are kept for after the display closes" {
     let s = Screen.new()
     let _ = update(mut s, .Report { event: .Notice { line: "Installed" } })

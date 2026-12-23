@@ -11,11 +11,12 @@ priv fn plain_write_failure(line: str) -> Option<std.sys.IoError> needs { std.sy
 
 /// A closed stdout must not fail an install, so the write error is dropped.
 pub fn say(line: str) needs { std.sys.Stdio } {
-    let _ = plain_write_failure(line)
+    let _ = plain_write_failure(terminal.sanitize(line))
 }
 
 pub fn warn(text: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("blood-install: warning: $text")
+    let shown = terminal.sanitize(text)
+    std.sys.Stdio.eprintln("blood-install: warning: $shown")
 }
 
 pub layer PlainReporter: Reporter needs { std.sys.Stdio } {

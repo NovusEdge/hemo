@@ -74,6 +74,52 @@ test "a temporary link left by a killed run is replaced and a real file there is
     }
 }
 
+priv fn default_set_silently(root: str, version: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    provide { SilentReporter } {
+        let _ = default_failure(root, version)
+    }
+}
+
+priv fn default_let_it_wait() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(500))?
+}
+
+test "no link moves while blood update holds the default lock" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", false)?
+        let held = acquire_lock("$r/.default.lock", LockRule { directory_means_held: false, wait_ms: 1000 })?
+        scope {
+            let waiting = fork { default_set_silently(r, "0.0.99") }
+            // `?` here would leave the linear task unconsumed.
+            let settled = try default_let_it_wait()
+            let moved = try std.sys.Fs.exists("$r/bin")
+            std.sys.Fs.close_quiet(move held)
+            std.tasks.Task.join_ok(move waiting)
+            assert settled.is_ok()
+            assert moved is .Ok(false)
+        }
+        assert std.sys.Fs.read_link("$r/default")? == "toolchains/v0.0.99"
+    }
+}
+
+test "default is the last link to move" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", true)?
+        // A file where `default`'s temporary link goes makes that one swap fail.
+        std.sys.write_text("$r/default.new-${std.sys.Process.pid()}", "GUARD")?
+        assert default_failure(r, "0.0.99") is .Some(.NotASymlink { .. })
+        assert std.sys.Fs.read_link("$r/bin/blood")? == "../default/blood"
+        assert std.sys.Fs.read_link("$r/bin/blood-dev")? == "../default/blood-dev"
+        assert !std.sys.Fs.exists("$r/default")?
+    }
+}
+
 test "a symlinked bin directory is refused" {
     provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("default")?

@@ -7,7 +7,6 @@ priv fn shellrc_env(home: str, shell: str) -> HostEnv {
 priv fn shellrc_file(edit: StartupEdit) -> str {
     match edit {
         .Append { file, .. } => file.clone(),
-        .Whole { file, .. } => file.clone(),
         .PrintOnly { .. } => "",
     }
 }
@@ -78,6 +77,35 @@ test "a block for another root is reported and the new line still added" {
     }
 }
 
+test "fish keeps the user's lines and reports another root's block" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        // A linked `conf.d`, as dotfile managers make it: the parent is created only when missing.
+        std.sys.Fs.make_dir_all("$t/.config/fish")?
+        std.sys.Fs.make_dir_all("$t/dotfiles")?
+        std.sys.Fs.symlink("$t/dotfiles", "$t/.config/fish/conf.d")?
+        let edit = startup_edit(shellrc_env(t, "/usr/bin/fish"), .LinuxX64, "/r/bin", .None)
+        let file = shellrc_file(edit)
+        let before = "set -g x 1\n# blood-install: /old/bin\nfish_add_path -g /old/bin\n"
+        std.sys.write_text(file, before)?
+        let done = apply_startup_edit(edit, "/r/bin")?
+        assert done.changed && done.warning.contains("/old/bin")
+        assert std.sys.Fs.read_text(file)? == "$before# blood-install: /r/bin\nfish_add_path -g /r/bin\n"
+    }
+}
+
+test "fish's conf.d is created when missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shellrc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let edit = startup_edit(shellrc_env(dir.path(), "/usr/bin/fish"), .LinuxX64, "/r/bin", .None)
+        assert apply_startup_edit(edit, "/r/bin")?.changed
+        assert std.sys.Fs.read_text(shellrc_file(edit))? == "# blood-install: /r/bin\nfish_add_path -g /r/bin\n"
+    }
+}
+
 test "a startup file that is a symlink stays one" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("shellrc")?
@@ -97,7 +125,7 @@ test "a file that cannot be opened is an error that names it" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let rc = dir.join("d")?
         std.sys.Fs.make_dir_all(rc)?
-        let named = try { let _ = apply_startup_edit(.Append { file: rc.clone(), line: "x" }, "/r/bin")?; "" } catch { ShellrcError.Unwritable { path, .. } => path, ShellrcError.Io { detail } => detail.clone() }
+        let named = try { let _ = apply_startup_edit(.Append { file: rc.clone(), line: "x" }, "/r/bin")?; "" } catch { ShellrcError.Unwritable { path, .. } => path }
         assert named == rc
     }
 }

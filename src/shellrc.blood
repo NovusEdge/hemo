@@ -25,7 +25,7 @@ pub fn startup_edit(env: HostEnv, host: Host, bin: str, zsh_dir: Option<str>) ->
     }
     if shell == "fish" {
         let config = shellrc_dir_or(env.xdg_config_home, "$home/.config")
-        return .Whole { file: "$config/fish/conf.d/blood.fish", line: line }
+        return .Append { file: "$config/fish/conf.d/blood.fish", line: line }
     }
     if shell == "zsh" {
         let dir = shellrc_dir_or(zsh_dir, home)
@@ -48,7 +48,6 @@ pub fn is_on_path(path: str, bin: str) -> bool needs { std.sys.Fs } {
 pub fn apply_startup_edit(edit: StartupEdit, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
     match edit {
         .Append { file, line } => shellrc_append(file, line, bin)?,
-        .Whole { file, line } => shellrc_write_whole(file, line, bin)?,
         .PrintOnly { .. } => Applied { changed: false, warning: "" },
     }
 }
@@ -56,16 +55,11 @@ pub fn apply_startup_edit(edit: StartupEdit, bin: str) -> Applied needs { std.sy
 priv fn shellrc_append(file: str, line: str, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
     let text = shellrc_read(file)?
     if shellrc_has_line(text, line) { return Applied { changed: false, warning: "" } }
+    // fish's `conf.d` need not exist yet.
+    shellrc_make_parent(file)?
     let separator: str = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
     shellrc_write(file, .Append, "$separator$SHELLRC_MARKER$bin\n$line\n")?
     Applied { changed: true, warning: shellrc_other_block(text, file, bin) }
-}
-
-priv fn shellrc_write_whole(file: str, line: str, bin: str) -> Applied needs { std.sys.Fs } fails { ShellrcError } {
-    if shellrc_has_line(shellrc_read(file)?, line) { return Applied { changed: false, warning: "" } }
-    shellrc_make_parent(file)?
-    shellrc_write(file, .Truncate, "$SHELLRC_MARKER$bin\n$line\n")?
-    Applied { changed: true, warning: "" }
 }
 
 /// A missing file reads as empty. Lossy, because a startup file need not be UTF-8 and the text is
