@@ -156,6 +156,8 @@ test "every version text has its short form" {
     screens_expect_version(screens_version_case("0.0.18", "", .Some("0.0.20"), false), "0.0.18", "0.0.18")
     screens_expect_version(screens_version_case("0.0.18", "0.0.18", .None, true), "0.0.18", "0.0.18")
     screens_expect_version(screens_version_case("0.0.18", "0.0.19", .None, false), "installed 0.0.19 → 0.0.18", "0.0.19 → 0.0.18")
+    screens_expect_version(screens_version_case("v0.0.19", "0.0.19", .None, false), "0.0.19", "0.0.19")
+    screens_expect_version(screens_version_case("v0.0.18", "", .None, false), "0.0.18", "0.0.18")
 }
 
 test "a repository that is not the default is named" {
@@ -416,16 +418,24 @@ test "a pasted path lands on one line and submits nothing" {
     screens_customize(mut s)
     screens_enter(mut s)
     let _ = screens_take_request(mut s)
-    s.root.set_text("")
-    screens_paste(mut s, "/opt/a b\n")
+    for (pasted, landed) in [("/opt/a b\n", "/opt/a b"), ("/opt/a\r\n", "/opt/a"), ("/opt/a \n\n", "/opt/a"), ("/opt/a\n  ", "/opt/a"), ("/opt/a\t", "/opt/a"), ("\n/opt/a", "/opt/a"), ("/opt/a\u{0}\n\u{c}", "/opt/a"), ("/opt/a\nb", "/opt/a b"), ("/opt/My ", "/opt/My "), (" dir", " dir")] {
+        s.root.set_text("")
+        screens_paste(mut s, pasted)
+        assert s.root.text() == landed
+    }
     screens_paste(mut s, "/x\u{1b}[31my")
     let text = s.root.text()
-    assert text.starts_with("/opt/a b")
     assert text.contains("/x")
-    assert !text.contains("\n")
     assert !text.contains("\u{1b}")
     assert screens_take_request(mut s).is_none()
     assert s.place == .Root
+
+    let version = screens_at()
+    screens_customize(mut version)
+    let _ = screens_press(mut version, terminal.KEY_DOWN)
+    screens_enter(mut version)
+    screens_paste(mut version, "0.0.18\n")
+    assert version.typed.text() == "0.0.18"
 }
 
 test "keys during the install do nothing" {

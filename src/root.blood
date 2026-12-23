@@ -52,8 +52,9 @@ priv fn root_requested(given: Option<str>, home: Option<str>) -> str fails { Roo
         asked.clone()
     }
     if root.contains("\n") { fail RootError.HasNewline }
-    // So that no later command reads the root as an option.
-    if root.starts_with("-") { return "./$root" }
+    // So that no later command reads the root as an option, and so that a directory named `~` is
+    // not shown, or pasted into a shell, as the home directory.
+    if root.starts_with("-") || root.starts_with("~") { return "./$root" }
     root
 }
 

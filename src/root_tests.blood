@@ -40,6 +40,9 @@ test "a newline is refused and a leading dash is a relative path" {
     provide { std.sys.Host } {
         assert root_refusal("/a\nb") is .Some(.HasNewline)
         assert resolve_root(.Some("-local"), .None)? == "./-local"
+        // Left bare it would be shown, and pasted into a shell, as the home directory.
+        assert resolve_root(.Some("~/b"), .None)? == "./~/b"
+        assert resolve_root(.Some("~"), .None)? == "./~"
     }
 }
 

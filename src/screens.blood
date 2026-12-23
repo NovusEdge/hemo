@@ -61,6 +61,10 @@ pub struct Screens {
 
 pub fn Screens.new(options: Options, move facts: RootFacts, home: str) -> Screens {
     let fallback = options.default_root.clone() ?? "$home/.blood"
+    // The panel and the version list compare versions as text, so `v0.0.19` must read as `0.0.19`.
+    // `latest` is not a version and stays.
+    let chosen = options.clone()
+    if (try check_version(chosen.version)).ok() is .Some(bare) { chosen.version = bare.clone() }
     Screens {
         place: .Summary,
         code: .None,
@@ -72,7 +76,7 @@ pub fn Screens.new(options: Options, move facts: RootFacts, home: str) -> Screen
         root: tui.TextInputState.single_line(),
         is_yes: false,
         note: "",
-        options: options.clone(),
+        options: move chosen,
         default_root: trim_root_tail(fallback),
         set_default: options.set_default,
         wants_path: options.path_choice != .Leave,
@@ -558,13 +562,34 @@ priv fn screens_on_yes_no(mut s: Screens, code: u32, mods: u8) -> tui.Action {
     .Redraw
 }
 
+/// Blank or a control byte, DEL included.
+priv fn screens_is_blank(byte: u8) -> bool { byte <= ' ' || byte == 127 }
+
+priv fn screens_is_spaces(run: str) -> bool {
+    for i in 0..run.len() { if run.byte(i) != ' ' { return false } }
+    true
+}
+
+/// Drops a line end or tab at either end of a paste, with the blanks around it: the text field
+/// turns it into a space, which would become part of a directory name. Spaces alone are kept.
+priv fn screens_pasted_body(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && screens_is_blank(text.byte(start)) { start += 1 }
+    let end: u64 = text.len()
+    while end > start && screens_is_blank(text.byte(end - 1)) { end -= 1 }
+    if screens_is_spaces(text[0..start]) { start = 0 }
+    if screens_is_spaces(text[end..]) { end = text.len() }
+    text[start..end].clone()
+}
+
 priv fn screens_paste_text(mut s: Screens, text: str) -> tui.Action {
+    let body = screens_pasted_body(text)
     if s.place == .Root && s.awaited is .None {
-        let _ = s.root.paste(text)
+        let _ = s.root.paste(body)
         return .Redraw
     }
     if s.place == .Version && s.is_typing {
-        let _ = s.typed.paste(text)
+        let _ = s.typed.paste(body)
         return .Redraw
     }
     .None
