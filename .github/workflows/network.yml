@@ -1,0 +1,68 @@
+name: Daily network test
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Not BLOOD_VERSION: the installer under test reads that one.
+  BLOOD_VERSION_PIN: 0.0.19
+
+jobs:
+  network:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: blood
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION_PIN }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Blood at the pinned version
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$(cat UPSTREAM_REF)/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION_PIN"
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install the Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends clang musl-dev binutils
+      # A fresh checkout has no .blood/ store, and the build refuses packages without a receipt.
+      - run: blood pkg fetch
+      # release-build.sh packs the licence files too, so this also builds what a release ships.
+      - run: tools/release-build.sh
+      - run: tests/network.sh build/pkg/hemo
+
+  report:
+    needs: network
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Daily network test failed
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          number=$(gh issue list --state open --limit 500 --json number,title \
+            --jq '[.[] | select(.title == env.TITLE) | .number][0] // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "Failed run: $RUN_URL"
+          fi

@@ -1,0 +1,15 @@
+/// Terminal installer for the Blood toolchain.
+Package {
+    name: "installer"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "installer.main"
+    // Only `src` is walked. The loader refuses any symlink it meets, and `spike/` holds some.
+    src: "src"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

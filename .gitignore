@@ -2,3 +2,5 @@
 # Throwaway feasibility programs, downloads and build output; only the findings are tracked.
 spike/*
 !spike/RESULT.md
+/build/
+/.worktrees/

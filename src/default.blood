@@ -1,0 +1,123 @@
+namespace installer
+
+/// install.sh:509-525. Holds the lock the compiler takes for `blood update`.
+pub fn set_default(root: str, version: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Reporter } fails { DefaultError } {
+    let lock = default_lock("$root/.default.lock")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let bin = "$root/bin"
+    if default_kind(bin)? is .Some(std.sys.FileKind.Symlink) { fail .SymlinkedDir { path: bin.clone() } }
+    default_make_dir(bin)?
+    let has_dev = is_executable_file("$root/toolchains/v$version/blood-dev")
+    // Every path is checked before the first swap, so a refusal leaves no link half changed.
+    default_require_link("$bin/blood")?
+    if has_dev { default_require_link("$bin/blood-dev")? }
+    default_require_link("$root/default")?
+    default_swap("../default/blood", "$bin/blood")?
+    if has_dev { default_swap("../default/blood-dev", "$bin/blood-dev")? }
+    default_swap("toolchains/v$version", "$root/default")?
+    if !has_dev { default_drop_link("$bin/blood-dev")? }
+}
+
+/// install.sh:529-531, plus a note for a `blood` that PATH finds before this install.
+pub fn shadow_notes(root: str, home: Option<str>, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let installed = "$root/bin/blood"
+    let noted: Option<str> = .None
+    if home is .Some(dir) && !dir.is_empty() {
+        let local = "$dir/.local/bin/blood"
+        if default_is_regular(local) {
+            notes.push("Note: $local already exists and may shadow this install; remove it or put $root/bin first in PATH.")
+            noted = default_resolve(local)
+        }
+    }
+    for entry in path.split(":") {
+        // An empty PATH entry is the working directory.
+        let dir: str = if entry.is_empty() { "." } else { entry.clone() }
+        let found = "$dir/blood"
+        // `bin/blood` is always a symlink, and `is_executable_file` answers false for one.
+        let .Some(real) = default_resolve(found) else { continue }
+        if !is_executable_file(real) { continue }
+        let is_installed = default_resolve(installed) is .Some(ours) && ours == real
+        let is_noted = noted is .Some(first) && first == real
+        if !is_installed && !is_noted {
+            notes.push("Note: $found comes first on PATH and shadows $installed.")
+        }
+        break
+    }
+    notes
+}
+
+priv fn default_resolve(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// False for a symlink.
+priv fn default_is_regular(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn default_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { DefaultError } {
+    try {
+        acquire_lock(path, LockRule { directory_means_held: false })?
+    } catch {
+        e => fail .Lock { cause: e },
+    }
+}
+
+/// `None` for a missing path.
+priv fn default_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { DefaultError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail .Io { detail: io_text(std.sys.io(kind, path)) }
+        },
+    }
+}
+
+priv fn default_require_link(path: str) needs { std.sys.Fs } fails { DefaultError } {
+    let .Some(kind) = default_kind(path)? else { return }
+    if kind != std.sys.FileKind.Symlink { fail .NotASymlink { path: path.clone() } }
+}
+
+priv fn default_make_dir(path: str) needs { std.sys.Fs } fails { DefaultError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}
+
+/// The new link is made beside the old one and renamed over it, so the path is never missing.
+priv fn default_swap(target: str, link: str) needs { std.sys.Fs, std.sys.Process } fails { DefaultError } {
+    let staged = "${link}.new-${std.sys.Process.pid()}"
+    // A killed run with the same pid can leave its link here. Anything but a link is not ours.
+    default_drop_link(staged)?
+    default_require_link(staged)?
+    try {
+        std.sys.Fs.symlink(target, staged)?
+        errdefer { let _ = try std.sys.Fs.remove(staged) }
+        std.sys.Fs.rename(staged, link)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: io_text(std.sys.io(kind, link)) },
+    }
+}
+
+/// Removes `path` only when it is a symlink, never what it points to.
+priv fn default_drop_link(path: str) needs { std.sys.Fs } fails { DefaultError } {
+    if !(default_kind(path)? is .Some(std.sys.FileKind.Symlink)) { return }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}

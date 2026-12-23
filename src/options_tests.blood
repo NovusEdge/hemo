@@ -1,0 +1,118 @@
+namespace installer
+
+priv fn options_env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+priv fn options_of(args: [str]) -> Options needs { std.sys.Env } fails { InputError } {
+    match parse_command_line(args, .None)? {
+        .Install { options } => options,
+        _ => fail .UnknownOption { option: "not an install" },
+    }
+}
+
+priv fn options_error(args: [str]) -> Option<InputError> needs { std.sys.Env } {
+    try {
+        let _ = parse_command_line(args, .None)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "no arguments means the latest release of the default repo" {
+    provide { std.sys.Env.Empty } {
+        let o = options_of([])?
+        assert o.version == "latest" && o.repo == "anomalyco/blood"
+        assert o.root is .None && o.local is .None
+        assert o.set_default && !o.plain && !o.skip_checks && o.path_choice == PathChoice.Ask
+    }
+}
+
+test "an option beats the environment and an empty variable counts as unset" {
+    let map = options_env([("BLOOD_VERSION", "0.0.7"), ("BLOOD_TOOLCHAIN_REPO", ""), ("BLOOD_RELEASE_REPO", "a/b"), ("BLOOD_HOME", "/opt/blood")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        let from_env = options_of([])?
+        assert from_env.version == "0.0.7" && from_env.repo == "a/b"
+        assert from_env.root is .Some(r) && r == "/opt/blood"
+        let given = options_of(["--version", "0.0.9", "--repo", "c/d", "--root", "/r"])?
+        assert given.version == "0.0.9" && given.repo == "c/d"
+        assert given.root is .Some(r) && r == "/r"
+    }
+}
+
+test "an archive needs its checksums and an exact version" {
+    provide { std.sys.Env.Empty } {
+        assert options_error(["--archive", "a"]) is .Some(.UnpairedArchive)
+        assert options_error(["--checksums", "s"]) is .Some(.UnpairedArchive)
+        assert options_error(["--archive", "a", "--checksums", "s"]) is .Some(.ArchiveNeedsVersion)
+        assert options_of(["--archive", "a", "--checksums", "s", "--version", "0.0.9"])?.local is .Some(_)
+    }
+}
+
+test "a missing value and an unknown option are named" {
+    provide { std.sys.Env.Empty } {
+        assert options_error(["--root"]) is .Some(.MissingValue { option }) && option == "--root"
+        assert options_error(["--native"]) is .Some(.UnknownOption { option }) && option == "--native"
+        assert options_error(["extra"]) is .Some(.UnknownOption { option }) && option == "extra"
+    }
+}
+
+test "help and the installer's own version win over what follows them" {
+    provide { std.sys.Env.Empty } {
+        assert parse_command_line(["--help", "--bogus"], .None)? is .Help
+        assert parse_command_line(["--installer-version"], .None)? is .InstallerVersion
+    }
+}
+
+test "a variable that is not UTF-8 is left out of the child environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOOD", "1")
+        std.sys.Env.Test.set_bytes("BAD", b"\xff\xfe")?
+        let entries = host_env().entries
+        assert entries.contains("GOOD=1")
+        for e in entries { assert !e.starts_with("BAD") }
+    }
+}
+
+test "self is a command only as the first argument" {
+    provide { std.sys.Env.Empty } {
+        assert parse_command_line(["self", "update"], .None)? is .SelfUpdate
+        assert parse_command_line(["self", "uninstall"], .None)? is .SelfUninstall
+        assert parse_command_line(["self", "--help"], .None)? is .Help
+        assert parse_command_line(["self", "update", "-h"], .None)? is .Help
+        assert options_error(["self"]) is .Some(.SelfNeedsCommand)
+        assert options_error(["self", "remove"]) is .Some(.SelfNeedsCommand)
+        assert options_error(["self", "update", "now"]) is .Some(.UnknownOption { option }) && option == "now"
+        assert options_error(["--plain", "self"]) is .Some(.UnknownOption { option }) && option == "self"
+    }
+}
+
+test "yes edits the startup file unless that was refused" {
+    provide { std.sys.Env.Empty } {
+        for flag in ["-y", "--yes"] {
+            let o = options_of([flag.clone()])?
+            assert o.assume_yes && o.path_choice == PathChoice.Edit
+        }
+        assert options_of(["-y", "--no-modify-path"])?.path_choice == PathChoice.Leave
+        assert options_of(["--no-modify-path", "-y"])?.path_choice == PathChoice.Leave
+        assert !options_of([])?.assume_yes
+    }
+}
+
+priv fn options_roots(args: [str], own: str) -> (str, str) needs { std.sys.Env } fails { InputError } {
+    match parse_command_line(args, .Some(own.clone()))? {
+        .Install { options } => (options.root ?? "none", options.default_root ?? "none"),
+        _ => fail .UnknownOption { option: "not an install" },
+    }
+}
+
+test "an installed hemo starts from its own root, after --root and BLOOD_HOME" {
+    provide { std.sys.Env.Empty } {
+        assert options_roots([], "/opt/blood")? == ("/opt/blood", "/opt/blood")
+        assert options_roots(["--root", "/r"], "/opt/blood")? == ("/r", "/opt/blood")
+        assert options_roots(["--root", ""], "/opt/blood")? == ("none", "/opt/blood")
+    }
+    let map = options_env([("BLOOD_HOME", "/env")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        assert options_roots([], "/opt/blood")? == ("/env", "/env")
+    }
+}

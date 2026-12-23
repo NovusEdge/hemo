@@ -1,0 +1,134 @@
+namespace installer
+
+/// The two files that say how far a download is: what arrived, and curl's `-D` header dump.
+pub struct Meter { file: str, headers: str }
+
+pub struct ChildRun { meter: Option<Meter> = .None, limit_ms: Option<u64> = .None }
+
+/// Runs `cmd` to the end with its output captured. A nonzero exit is a normal `Output`. The child
+/// and its process group are killed on a cancel or after `limit_ms`.
+pub fn run_child(cmd: std.sys.Command, run: ChildRun) -> std.sys.Output needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { ChildError } {
+    let program = cmd.program.clone()
+    let child = child_spawn(cmd)?
+    child.close_stdin()
+    let watched = try child_watch(mut child, program, run)
+    match move watched {
+        .Ok(_) => child_collect(move child)?,
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+}
+
+/// The status as a shell reports it in `$$?`, and 255 when the system gave none.
+pub fn exit_number(status: std.sys.Exit) -> u32 {
+    match status {
+        .Code(code) => code.to_u32(),
+        .Signal(number) => 128 + number.to_u32(),
+        .Unknown => 255,
+    }
+}
+
+/// `curl -L -D` appends one header block per response, so only the last block describes the body.
+pub fn content_length(headers: str) -> Option<u64> {
+    let length: Option<u64> = .None
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            length = .None
+            continue
+        }
+        let parts = line.split(":")
+        if parts.len() == 2 && std.text.eq_ignore_ascii_case(parts[0], "content-length") {
+            length = child_parse_length(parts[1])
+        }
+    }
+    length
+}
+
+priv fn child_parse_length(value: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(value.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// `Process.run` cannot be cancelled, and `own_group` in `piped()` keeps a typed Ctrl-C from ending
+// the child before the job sees the cancel.
+priv fn child_spawn(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { ChildError } {
+    let program = cmd.program.clone()
+    try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound { fail .NotFound { program } }
+            fail .Io { detail: io_text(std.sys.io(kind, path)) }
+        },
+    }
+}
+
+priv fn child_watch(mut child: std.sys.IoChild, program: str, run: ChildRun) needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { ChildError } {
+    let started = std.perf.now_ns()
+    while child_still_running(mut child)? {
+        if run.meter is .Some(meter) { child_report(meter) }
+        // `wait_within` answers None at once on a cancelled scope, so without this the loop spins.
+        child_checkpoint()?
+        if run.limit_ms is .Some(limit) && std.perf.now_ns() - started > limit * 1_000_000 {
+            fail .TimedOut { program: program.clone() }
+        }
+    }
+}
+
+priv fn child_still_running(mut child: std.sys.IoChild) -> bool fails { ChildError } {
+    try {
+        if child.try_wait()? is .None {
+            child.wait_within(100_000_000)? is .None
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}
+
+priv fn child_checkpoint() needs { std.tasks.Tasks } fails { ChildError } {
+    try {
+        std.tasks.sleep(std.time.millis(0))?
+    } catch {
+        std.tasks.Cancelled {} => fail .Cancelled,
+    }
+}
+
+priv fn child_collect(move child: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { ChildError } {
+    try {
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}
+
+priv fn child_report(meter: Meter) needs { std.sys.Fs, Reporter } {
+    let received = child_received(meter.file)
+    let total = child_announced_length(meter.headers)
+    Reporter.emit(.Progress { received, total })
+}
+
+// Both files appear only once curl has a response, so a missing one is ordinary.
+priv fn child_received(file: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(file)?.len
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+priv fn child_announced_length(headers: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        content_length(std.sys.Fs.read_text(headers)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}

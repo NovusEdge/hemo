@@ -1,0 +1,142 @@
+namespace installer
+
+pub struct Stage {
+    dir: str
+    version: str
+    repo: str
+    digest: str
+    /// Publish over a complete toolchain from the same repository too.
+    replace: bool = false
+}
+
+/// install.sh:476-480. A receipt that came out of the archive must not survive: the next run
+/// trusts both.
+pub fn seal_stage(s: Stage) needs { std.sys.Fs } fails { PublishError } {
+    let dir = s.dir.clone()
+    publish_receipt("$dir/.source-repo", "${s.repo}\n")?
+    publish_receipt("$dir/.archive-sha256", "${s.digest}\n")?
+    publish_set_mode(dir, 0o755)?
+}
+
+@derive(Copy)
+pub enum Published { Installed, AlreadyThere }
+
+/// install.sh:483-507. `s.dir` must be inside `toolchains`, so the rename is atomic.
+pub fn publish_stage(s: Stage, toolchains: str) -> Published needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { PublishError } {
+    let version = s.version.clone()
+    let target = "$toolchains/v$version"
+    let lock = publish_lock("$toolchains/.install-$version.lock")?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !s.replace && is_complete_toolchain(target) && is_from_repo(target, s.repo) { return .AlreadyThere }
+    let aside = publish_move_aside(target, toolchains, version)?
+    try { std.sys.Fs.rename(s.dir, target)? } catch {
+        e => {
+            let detail = io_text(e)
+            if aside is .Some(old) && !publish_restore(old, target) {
+                fail .Io { detail: "$detail; the previous install was left at $old" }
+            }
+            fail .Io { detail: detail.clone() }
+        }
+    }
+    if aside is .Some(old) { publish_discard(old) }
+    .Installed
+}
+
+priv fn publish_restore(old: str, target: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(old, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The new toolchain is already live, so a leftover that cannot be deleted only warns.
+priv fn publish_discard(old: str) needs { std.sys.Fs, Reporter } {
+    try {
+        remove_protected_tree(old)?
+    } catch {
+        TreeError.Io { detail } => Reporter.emit(.Warned { message: "could not remove the previous install: $detail" }),
+    }
+}
+
+/// install.sh holds this lock as a directory, so one at the path is waited on.
+priv fn publish_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { PublishError } {
+    try {
+        acquire_lock(path, LockRule { directory_means_held: true })?
+    } catch {
+        e => fail .Lock { cause: e },
+    }
+}
+
+/// Where the old `target` went, or `None` when nothing was there.
+priv fn publish_move_aside(target: str, toolchains: str, version: str) -> Option<str> needs { std.sys.Fs } fails { PublishError } {
+    if !publish_is_taken(target)? { return .None }
+    for _ in 0..64 {
+        let aside = publish_unused(toolchains, ".old-$version.")?
+        if publish_rename_to_free(target, aside)? { return .Some(aside) }
+    }
+    fail .Io { detail: "$toolchains/.old-$version.: ${std.sys.IoKind.Exists.message()}" }
+}
+
+/// False when something appeared at `to` and made the rename fail, so another name is needed.
+priv fn publish_rename_to_free(from: str, to: str) -> bool needs { std.sys.Fs } fails { PublishError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        e => {
+            if publish_is_taken(to)? { return false }
+            fail .Io { detail: io_text(e) }
+        }
+    }
+}
+
+/// A dangling symlink counts.
+priv fn publish_is_taken(path: str) -> bool needs { std.sys.Fs } fails { PublishError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail .Io { detail: io_text(e) },
+    }
+}
+
+priv fn publish_unused(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { PublishError } {
+    try {
+        unused_path(parent, prefix)?
+    } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn publish_receipt(path: str, line: str) needs { std.sys.Fs } fails { PublishError } {
+    publish_remove(path)?
+    publish_create(path, line)?
+}
+
+priv fn publish_remove(path: str) needs { std.sys.Fs } fails { PublishError } {
+    try {
+        remove_protected_tree(path)?
+    } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+/// Exclusive, so a symlink that reappears at `path` is refused instead of written through.
+priv fn publish_create(path: str, text: str) needs { std.sys.Fs } fails { PublishError } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: io_text(std.sys.io(kind, path)) },
+    }
+}
+
+priv fn publish_set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { PublishError } {
+    try {
+        set_path_mode(path, mode)?
+    } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}

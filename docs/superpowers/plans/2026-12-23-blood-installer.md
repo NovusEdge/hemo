@@ -90,11 +90,11 @@ Paste this section into every dispatch.
 
 You are implementing one task in a small Blood program. You have not used Blood before.
 
-**Read first:** `/home/novusedge/Projects/blood-upstream/skills/blood/SKILL.md`, then `references/traps.md` beside it. The upstream checkout is read-only, stays at tag v0.0.19, and holds the source of `std/` and `pkg/`. For an API question, run `blood show --docs <symbol>` or grep that checkout. Working spike programs are in `/home/novusedge/Projects/blood-installer/spike/{q2,q3,q4,q5,q6,cancel}/main.blood`, findings in `spike/RESULT.md` and `spike/CANCEL-RESULT.md`. The upstream script: `git -C /home/novusedge/Projects/blood-upstream show 9aed4b2:tools/install/install.sh`.
+**Read first:** `/home/novusedge/Projects/blood-upstream/skills/blood/SKILL.md`, then `references/traps.md` beside it. The upstream checkout is read-only, stays at tag v0.0.19, and holds the source of `std/` and `pkg/`. For an API question, run `blood show --docs <symbol>` or grep that checkout. Working spike programs are in `/home/novusedge/Projects/hemo/spike/{q2,q3,q4,q5,q6,cancel}/main.blood`, findings in `spike/RESULT.md` and `spike/CANCEL-RESULT.md`. The upstream script: `git -C /home/novusedge/Projects/blood-upstream show 9aed4b2:tools/install/install.sh`.
 
 **About the code in this plan.** Fragments taken from the spikes compiled on 0.0.19. The rest was written from signatures and has not been compiled. When the compiler refuses a line, change its form and keep the signature, the behaviour and the test. Report a signature that cannot work instead of changing it, since another task relies on it.
 
-**Commands.** Work only in your worktree, `/home/novusedge/Projects/blood-installer/.worktrees/tNN`. Run every Blood command through the wrapper, which caps memory, sets `BLOOD_JOBS=2` and an on-disk `TMPDIR`, and may wait for a build slot:
+**Commands.** Work only in your worktree, `/home/novusedge/Projects/hemo/.worktrees/tNN`. Run every Blood command through the wrapper, which caps memory, sets `BLOOD_JOBS=2` and an on-disk `TMPDIR`, and may wait for a build slot:
 
 ```sh
 tools/blood.sh test src/<file>_tests.blood      # while iterating: only your tests
@@ -135,7 +135,7 @@ provide { std.sys.Host } {
 }
 ```
 
-**Finish.** Commit once in your worktree with `git commit -s` and the subject the task gives. No co-author or AI attribution lines. Do not push. Then write the full findings to the task's report file under `/home/novusedge/Projects/blood-installer/spike/reports/`: what you built, test output, every change of form from this plan, and a "Blood issues" heading with a minimal reproduction and exact output for each compiler or library fault you met. File nothing upstream. Reply in at most ten lines.
+**Finish.** Commit once in your worktree with `git commit -s` and the subject the task gives. No co-author or AI attribution lines. Do not push. Then write the full findings to the task's report file under `/home/novusedge/Projects/hemo/spike/reports/`: what you built, test output, every change of form from this plan, and a "Blood issues" heading with a minimal reproduction and exact output for each compiler or library fault you met. File nothing upstream. Reply in at most ten lines.
 
 Every task has the same rhythm: write the tests, run them and see them fail (`unbound_name` for the function under test), implement, run them and see them pass, `check` and `lint`, commit, report. The steps below name what is particular to the task.
 
@@ -3025,7 +3025,7 @@ The TUI runner is the spike's `run_tui` with these differences:
 timeout 540 tools/blood.sh build installer.main -o build/blood-install
 ```
 
-- [ ] **Step 3: Run it by hand** and put the output in the report. `$D` is `/home/novusedge/Projects/blood-installer/spike/dl`, which holds the real 0.0.19 release; `$R` is a fresh directory under `build/tmp`.
+- [ ] **Step 3: Run it by hand** and put the output in the report. `$D` is `/home/novusedge/Projects/hemo/spike/dl`, which holds the real 0.0.19 release; `$R` is a fresh directory under `build/tmp`.
 
 ```sh
 build/blood-install --installer-version; build/blood-install --help; build/blood-install --bogus; echo "rc=$?"
@@ -3418,7 +3418,7 @@ ls -l "build/dist/blood-install-$host.tar.gz"
 
 ```sh
 BLOOD=tools/blood.sh tools/release-build.sh; echo "rc=$?"        # expected: rc=1, linked against glibc
-BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/blood-installer/spike/q7/sysroot tools/release-build.sh
+BLOOD=tools/blood.sh BLOOD_MUSL_SYSROOT=/home/novusedge/Projects/hemo/spike/q7/sysroot tools/release-build.sh
 file build/pkg/blood-install                                     # statically linked
 tests/upstream/run.sh build/pkg/blood-install
 ```

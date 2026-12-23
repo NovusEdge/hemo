@@ -1,0 +1,12 @@
+namespace installer
+
+/// The version `<root>/default` selects, when it is a complete toolchain from `repo`. Only the
+/// link text hemo, install.sh and `blood toolchain default` write counts.
+pub fn installed_version(root: str, repo: str) -> Option<str> needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link("$root/default")? } catch { std.sys.IoError { .. } => return .None }
+    if !target.starts_with("toolchains/v") { return .None }
+    let version = target[12..].clone()
+    let dir = "$root/toolchains/v$version"
+    if !is_semver(version) || !is_complete_toolchain(dir) || !is_from_repo(dir, repo) { return .None }
+    .Some(version)
+}

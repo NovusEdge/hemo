@@ -1,0 +1,48 @@
+namespace installer
+
+priv fn smoke_result(t: str, script: str, suspects: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { std.sys.IoError, TreeError } {
+    std.sys.Fs.make_dir_all("$t/stage")?
+    std.sys.Fs.make_dir_all("$t/work")?
+    std.sys.write_text("$t/stage/blood", script)?
+    set_path_mode("$t/stage/blood", 0o755)?
+    let entries: Vec<str> = ["PATH=/usr/bin:/bin", "BLOOD_HOME=/bogus", "BLOOD_DB=/bogus", "BLOOD_STD_STORE=/bogus", "BLOOD_TOOLCHAIN=9.9.9", "BLOOD_CALLS=on", "TMPDIR=relative"]
+    try { smoke_test(SmokeRun { stage: "$t/stage", version: "0.0.92", work: "$t/work" }, entries, suspects)?; "" } catch { e => message(.Smoke(e)) }
+}
+
+test "the child environment pins the toolchain and drops the caller's settings" {
+    let env = smoke_env(["A=1", "BLOOD_DB=x", "BLOOD_HOME=x", "BLOOD_STD_STORE=x", "BLOOD_TOOLCHAIN=9", "BLOOD_TOOLCHAIN_AUTO=1", "BLOOD_CALLS=on", "TMPDIR=t", "BLOOD_DBX=keep"], "/w")
+    let want: Vec<str> = ["A=1", "BLOOD_DBX=keep", "TMPDIR=/w", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_CALLS=off"]
+    assert env == want
+}
+
+test "a good binary passes, with warnings on stderr and a build id" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("smoke")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let script = "#!/bin/sh\n[ \"$$TMPDIR\" = '$t/work' ] && [ \"$$(pwd)\" = '$t/work' ] && [ -z \"$${BLOOD_HOME:-}\" ] || exit 9\necho warning >&2\necho 'blood 0.0.92 (#abc)'\necho more\n"
+        assert smoke_result(t, script, [])? == ""
+    }
+}
+
+test "wrong or missing output is shown" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("smoke")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        assert smoke_result(t, "#!/bin/sh\nexit 0\n", [])? == "staged blood --version produced unexpected output: <empty>"
+        assert smoke_result(t, "#!/bin/sh\necho blood 0.0.921\n", [])? == "staged blood --version produced unexpected output: blood 0.0.921"
+    }
+}
+
+test "a crash gives the exit status, the output and the check that warned" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("smoke")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let start = "staged blood binary failed to run --version"
+        assert smoke_result(t, "#!/bin/sh\necho illegal >&2\nexit 132\n", ["no avx2"])? == "$start (exit 132; incompatible CPU/libc or corrupt archive): illegal; likely cause: no avx2"
+        assert smoke_result(t, "#!/bin/sh\necho on stdout\nkill -ILL $$$$\n", [])?.starts_with("$start (exit 132;")
+        assert smoke_result(t, "#!/no/such/interpreter\n", [])?.starts_with("$start (exit 126;")
+    }
+}

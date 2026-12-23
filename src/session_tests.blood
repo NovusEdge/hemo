@@ -1,0 +1,71 @@
+namespace installer
+
+priv fn session_test_options(root: str) -> Options {
+    Options { version: "latest", repo: DEFAULT_REPO.clone(), root: .Some(root.clone()), local: .None, set_default: true, plain: false, path_choice: .Ask, skip_checks: false }
+}
+
+priv fn session_test_state() -> Session {
+    let facts = RootFacts {
+        root: "/home/u/.blood",
+        installed: .None,
+        startup: .Append { file: "/home/u/.bashrc", line: "x" },
+        on_path: false,
+    }
+    Session { screens: Screens.new(session_test_options("/home/u/.blood"), move facts, "/home/u"), install: Screen.new() }
+}
+
+test "a first look finds the installed version and the startup file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/r/toolchains/v0.0.99", DEFAULT_REPO)?
+        std.sys.Fs.symlink("toolchains/v0.0.99", "$t/r/default")?
+        let options = Options { set_default: false, path_choice: .Leave, ..session_test_options("$t/r") }
+        let facts = session_facts(options, install_env("$t/home"))?
+        assert facts.installed is .Some(version) && version == "0.0.99"
+        assert facts.startup is .Append { .. }
+        remove_protected_tree("$t/r/toolchains")?
+    }
+}
+
+test "a refused root becomes a message with its number" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let answer = session_answer(7, session_test_options("/"), install_env("/home/u"))
+        assert answer is .Refused { number, text } && number == 7 && text == "toolchain root must not be '/'"
+    }
+}
+
+test "requests go to the task that serves them" {
+    let jobs = std.sync.Channel.new<Request>(2)
+    let lists = std.sync.Channel.new<bool>(2)
+    let job_sink = jobs.sink()
+    let list_sink = lists.sink()
+
+    let s = session_test_state()
+    // The second row of the summary is Customize, which asks for the list of versions.
+    let _ = screens_event(mut s.screens, terminal.Event.Key { code: '2', mods: 0, kind: terminal.KEY_PRESS }, [])
+    session_forward(mut s, job_sink, list_sink)
+    assert lists.try_recv() is .Ok(_)
+    assert jobs.try_recv() is .Err(_)
+    session_forward(mut s, job_sink, list_sink)
+    assert lists.try_recv() is .Err(_)
+
+    screens_start_install(mut s.screens)
+    session_forward(mut s, job_sink, list_sink)
+    assert jobs.try_recv() is .Ok(.Install { .. })
+    assert lists.try_recv() is .Err(_)
+    session_forward(mut s, job_sink, list_sink)
+    assert jobs.try_recv() is .Err(_)
+
+    std.sync.Sink.release(move job_sink)
+    std.sync.Sink.release(move list_sink)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move lists)
+}
+
+test "the resolved version reaches the panel" {
+    let s = session_test_state()
+    let _ = session_update(mut s, .Report { event: .Resolved { version: "0.0.99" } })
+    assert screens_rows(s.screens)[0].value == "0.0.99 (latest)"
+}

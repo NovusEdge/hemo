@@ -1,0 +1,227 @@
+namespace installer
+
+test "an installed copy names its root, and any other path names none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/x/bin")?
+        std.sys.write_text("$t/x/bin/hemo", "x")?
+        assert tool_root("$t/x/bin/hemo") is .None
+        std.sys.Fs.make_dir_all("$t/x/toolchains")?
+        assert tool_root("$t/x/bin/hemo") is .Some(root) && root == "$t/x"
+        std.sys.write_text("$t/x/bin/other", "x")?
+        assert tool_root("$t/x/bin/other") is .None
+        assert tool_root("$t/x/bin/hemo (deleted)") is .None
+        std.sys.Fs.make_dir_all("$t/y/toolchains")?
+        std.sys.Fs.make_dir_all("$t/y/bin")?
+        std.sys.Fs.symlink("$t/x/bin/hemo", "$t/y/bin/hemo")?
+        assert tool_root("$t/y/bin/hemo") is .None
+    }
+}
+
+test "a toolchains link does not make a root" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/x/bin")?
+        std.sys.Fs.make_dir_all("$t/real")?
+        std.sys.write_text("$t/x/bin/hemo", "x")?
+        std.sys.Fs.symlink("$t/real", "$t/x/toolchains")?
+        assert tool_root("$t/x/bin/hemo") is .None
+    }
+}
+
+/// Appends one line to `log` for each notice and warning.
+priv layer ToolRecorder(log: str): Reporter needs { std.sys.Fs } {
+    fn emit(move event: Event) {
+        let line = match event {
+            .Notice { line } => "notice $line",
+            .Warned { message } => "warned $message",
+            _ => return,
+        }
+        let _ = try tool_record(log, line)
+    }
+}
+
+priv fn tool_record(log: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+}
+
+/// What `place_tool` on the root `t` reported.
+priv fn tool_place(t: str) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { ToolError, std.sys.IoError, Malformed } {
+    provide { ToolRecorder("$t/log") } {
+        place_tool(t, ["PATH=/usr/bin:/bin"])?
+    }
+    if !std.sys.Fs.exists("$t/log")? { return "" }
+    let events = std.sys.Fs.read_text("$t/log")?
+    std.sys.Fs.remove("$t/log")?
+    events
+}
+
+priv fn tool_place_error(t: str) -> Option<ToolError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    provide { SilentReporter } {
+        try {
+            place_tool(t, ["PATH=/usr/bin:/bin"])?
+            .None
+        } catch { e => .Some(e) }
+    }
+}
+
+priv fn tool_fake(t: str, body: str, mode: u32 = 0o755) -> str needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    std.sys.Fs.make_dir_all("$t/bin")?
+    std.sys.write_text("$t/bin/hemo", "#!/bin/sh\n$body\n")?
+    set_path_mode("$t/bin/hemo", mode)?
+    "#!/bin/sh\n$body\n"
+}
+
+priv fn tool_installed_notice(t: str) -> str {
+    "notice Installed hemo $INSTALLER_VERSION to $t/bin/hemo\n"
+}
+
+test "a missing hemo is installed and announced" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/bin")?
+        assert tool_place(t)? == tool_installed_notice(t)
+        let placed = std.sys.Fs.stat("$t/bin/hemo")?
+        assert placed.kind is .File
+        assert placed.mode & 0o777 == 0o755
+        assert std.sys.Fs.list("$t/bin")?.len() == 1
+    }
+}
+
+test "an older hemo is replaced" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let _ = tool_fake(t, "echo hemo 0.0.1")?
+        assert tool_place(t)? == tool_installed_notice(t)
+        assert std.sys.Fs.stat("$t/bin/hemo")?.len == std.sys.Fs.stat(running_tool()?)?.len
+        assert std.sys.Fs.list("$t/bin")?.len() == 1
+    }
+}
+
+test "the same version is left alone without a word" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let script = tool_fake(t, "echo hemo $INSTALLER_VERSION")?
+        assert tool_place(t)? == ""
+        assert std.sys.Fs.read_text("$t/bin/hemo")? == script
+    }
+}
+
+test "a newer hemo is kept and named" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let script = tool_fake(t, "echo hemo 9.0.0")?
+        assert tool_place(t)? == "notice Kept hemo 9.0.0 at $t/bin/hemo; this one is $INSTALLER_VERSION\n"
+        assert std.sys.Fs.read_text("$t/bin/hemo")? == script
+    }
+}
+
+test "a file that is no hemo is kept with a warning" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let warning = "warned $t/bin/hemo is not a hemo that runs; it was left alone\n"
+        for (body, mode) in [("echo mine", 0o755u32),("echo hemo 0.0.1; exit 3", 0o755), ("echo hemo 0.0.1", 0o644)] {
+            let script = tool_fake(t, body, mode)?
+            assert tool_place(t)? == warning
+            assert std.sys.Fs.read_text("$t/bin/hemo")? == script
+        }
+    }
+}
+
+test "a hemo that does not answer is given up on" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let script = tool_fake(t, "exec /bin/sleep 60")?
+        assert tool_place(t)? == "warned $t/bin/hemo is not a hemo that runs; it was left alone\n"
+        assert std.sys.Fs.read_text("$t/bin/hemo")? == script
+    }
+}
+
+test "a link or a directory at the place is kept" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let warning = "warned $t/bin/hemo is not a regular file; hemo was not installed there\n"
+        std.sys.Fs.make_dir_all("$t/bin")?
+        std.sys.write_text("$t/outside", "theirs")?
+        std.sys.Fs.symlink("$t/outside", "$t/bin/hemo")?
+        assert tool_place(t)? == warning
+        assert std.sys.Fs.read_text("$t/outside")? == "theirs"
+        std.sys.Fs.remove("$t/bin/hemo")?
+        std.sys.Fs.make_dir_all("$t/bin/hemo")?
+        assert tool_place(t)? == warning
+        assert std.sys.Fs.list("$t/bin/hemo")?.is_empty()
+    }
+}
+
+test "a bin directory that cannot be written is an error and leaves nothing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/bin")?
+        set_path_mode("$t/bin", 0o555)?
+        defer { let _ = try set_path_mode("$t/bin", 0o755) }
+        assert tool_place_error(t) is .Some(.Io { .. })
+        assert std.sys.Fs.list("$t/bin")?.is_empty()
+    }
+}
+
+test "the running binary is not copied over itself" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/bin")?
+        let own = running_tool()?
+        assert tool_is_same_file(own, std.sys.Fs.stat(own)?)
+        assert tool_place(t)? == tool_installed_notice(t)
+        assert !tool_is_same_file(own, std.sys.Fs.stat("$t/bin/hemo")?)
+    }
+}
+
+test "removing takes only the installed file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/x/bin")?
+        std.sys.Fs.make_dir_all("$t/x/toolchains")?
+        std.sys.write_text("$t/x/bin/hemo", "x")?
+        std.sys.write_text("$t/x/bin/blood", "x")?
+        assert remove_tool("$t/x/bin/hemo")? == "$t/x"
+        assert !std.sys.Fs.exists("$t/x/bin/hemo")?
+        assert std.sys.Fs.exists("$t/x/bin/blood")?
+        assert std.sys.Fs.exists("$t/x/toolchains")?
+        std.sys.Fs.make_dir_all("$t/loose/bin")?
+        std.sys.write_text("$t/loose/bin/hemo", "x")?
+        assert tool_remove_error("$t/loose/bin/hemo") is .Some(.NotInstalled { .. })
+        assert std.sys.Fs.exists("$t/loose/bin/hemo")?
+    }
+}
+
+priv fn tool_remove_error(path: str) -> Option<ToolError> needs { std.sys.Fs } {
+    try {
+        let _ = remove_tool(path)?
+        .None
+    } catch { e => .Some(e) }
+}

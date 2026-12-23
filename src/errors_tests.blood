@@ -1,0 +1,44 @@
+namespace installer
+
+test "an error keeps the wording install.sh uses" {
+    assert message(.Input(.MissingValue { option: "--root" })) == "--root requires a value"
+    assert message(.Root(.IsFilesystemRoot)) == "toolchain root must not be '/'"
+    assert message(.Verify(.Mismatch { name: "a.tar.gz", got: "1", expected: "2" })) == "SHA-256 mismatch for a.tar.gz (got 1, expected 2)"
+}
+
+test "a download error ends with what curl said" {
+    let quiet = message(.Fetch(.LatestUnresolved { repo: "o/r", detail: "" }))
+    let loud = message(.Fetch(.LatestUnresolved { repo: "o/r", detail: "curl: (22) 403" }))
+    assert quiet == "could not resolve latest release version for o/r (pass --version X.Y.Z)"
+    assert loud == "$quiet: curl: (22) 403"
+}
+
+test "a failed smoke test names the checks that warned" {
+    let e: Error = .Smoke(.RunFailed { exit: 132, detail: "illegal instruction", suspects: ["the CPU lacks avx2"] })
+    assert message(e) == "staged blood binary failed to run --version (exit 132; incompatible CPU/libc or corrupt archive): illegal instruction; likely cause: the CPU lacks avx2"
+}
+
+test "an empty version line is shown as empty" {
+    assert message(.Smoke(.WrongOutput { line: "" })) == "staged blood --version produced unexpected output: <empty>"
+}
+
+test "a cancel is recognised at any depth" {
+    assert is_cancelled(.Cancelled)
+    assert is_cancelled(.Fetch(.Cancelled))
+    assert is_cancelled(.Publish(.Lock(.Cancelled)))
+    assert !is_cancelled(.Publish(.Lock(.TimedOut { path: "x" })))
+    assert exit_code(.Cancelled) == 130 && exit_code(.Io { detail: "x" }) == 1
+}
+
+test "the self commands, the version list and hemo's own copy have their wording" {
+    assert message(.Input(.SelfNeedsCommand)) == "self needs update or uninstall"
+    assert message(.Fetch(.ListUnavailable { repo: "o/r", detail: "" })) == "could not list the releases of o/r"
+    assert message(.Fetch(.ListUnavailable { repo: "o/r", detail: "curl: (22) 403" })) == "could not list the releases of o/r: curl: (22) 403"
+    assert message(.Tool { cause: .NotInstalled { path: "/x" } }) == "this hemo runs from /x and is not installed; run hemo to install it"
+    assert message(.Tool { cause: .NotAFile { path: "/x" } }) == "/x is no longer an installed hemo; it was left alone"
+    assert message(.Tool { cause: .WrongVersion { expected: "0.2.0" } }) == "the downloaded hemo does not run or is not version 0.2.0"
+    assert message(.Tool { cause: .Io { detail: "disk full" } }) == "disk full"
+    assert message(.Tool { cause: .Cancelled }) == "cancelled"
+    assert exit_code(.Tool { cause: .Cancelled }) == 130
+    assert exit_code(.Tool { cause: .NotInstalled { path: "/x" } }) == 1
+}

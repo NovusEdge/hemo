@@ -1,0 +1,124 @@
+namespace installer
+
+priv const VERIFY_CHUNK: u64 = 1_048_576
+priv const VERIFY_MAX_SUMS_BYTES: u64 = 1_048_576
+
+/// The lower-case digest `sums` lists for `name`, `.None` when it lists none. Every line must be
+/// well formed, not only the one for `name` (install.sh `parse_sha256sums`).
+pub fn listed_digest(sums: str, name: str) -> Option<str> fails { VerifyError } {
+    let found: Option<str> = .None
+    for raw_line in sums.split("\n") {
+        let line = raw_line.replace("\r", "")
+        if line.is_empty() { continue }
+        verify_line_shape(line)?
+        let listed: view str = if line[66..].starts_with("./") { line[68..] } else { line[66..] }
+        if listed != name { continue }
+        // Interpolation copies; lower-casing the slice itself is refused as `view_escapes` of `line`.
+        let as_written = "${line[0..64]}"
+        let digest = std.text.ascii_lower_str(as_written)
+        if found is .Some(earlier) && earlier != digest {
+            fail VerifyError.Conflicting { name: name.clone() }
+        }
+        found = .Some(move digest)
+    }
+    found
+}
+
+/// 64 hex digits, then `  ` or ` *`. Passing makes byte 66 a character boundary, because every
+/// byte before it is ASCII.
+priv fn verify_line_shape(line: str) fails { VerifyError } {
+    if line.len() < 64 { fail VerifyError.BadLine }
+    for i in 0..64u64 {
+        if !verify_is_hex(line.byte(i)) { fail VerifyError.BadDigest }
+    }
+    if line.len() < 66 || line.byte(64) != ' ' || (line.byte(65) != ' ' && line.byte(65) != '*') {
+        fail VerifyError.BadSeparator
+    }
+}
+
+priv fn verify_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn read_sums(path: str) -> str needs { std.sys.Fs } fails { VerifyError } {
+    let bytes = verify_read_sums_bytes(path)?
+    try { bytes.to_str()? } catch { std.Malformed { .. } => fail VerifyError.BadLine }
+}
+
+priv fn verify_read_sums_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { VerifyError } {
+    try {
+        std.sys.Fs.read_regular_bounded(path, VERIFY_MAX_SUMS_BYTES)?
+    } catch {
+        e => {
+            if e.kind is .NotFound { fail VerifyError.SumsNotFound { path: path.clone() } }
+            fail VerifyError.Io { detail: io_text(e) }
+        },
+    }
+}
+
+/// The descriptor is what gets hashed and unpacked, so a file swapped at `path` afterwards is
+/// never read.
+pub fn open_archive(path: str) -> std.os.Fd needs { std.sys.Fs } fails { VerifyError } {
+    let fd = verify_open(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = verify_stat(fd, path)?
+    if !(stat.kind is .File) { fail VerifyError.ArchiveNotRegular { path: path.clone() } }
+    if stat.len > MAX_ARCHIVE_BYTES { fail VerifyError.ArchiveTooLarge { path: path.clone() } }
+    fd
+}
+
+/// Non-blocking, so a FIFO at `path` cannot hang the open.
+priv fn verify_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { VerifyError } {
+    try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => {
+            if e.kind is .NotFound { fail VerifyError.ArchiveNotFound { path: path.clone() } }
+            // O_NOFOLLOW reports a symlink as ELOOP.
+            if e.kind is .Other { code } && code == std.os.ELOOP {
+                fail VerifyError.ArchiveNotRegular { path: path.clone() }
+            }
+            fail VerifyError.Io { detail: io_text(e) }
+        },
+    }
+}
+
+priv fn verify_stat(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { VerifyError } {
+    try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail VerifyError.Io { detail: io_text(e.with_path(path)) },
+    }
+}
+
+/// Reads by offset: the same descriptor is unpacked afterwards, and `Fs` has no seek.
+pub fn sha256_of(fd: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { VerifyError } {
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(VERIFY_CHUNK)
+    let at: u64 = 0
+    loop {
+        verify_checkpoint()?
+        chunk.clear()
+        let n = verify_read(fd, at, mut chunk)?
+        if n == 0 { break }
+        hasher.update(chunk.view_of())
+        at += n
+    }
+    std.enc.hex_str(hasher.finish())
+}
+
+priv fn verify_checkpoint() needs { std.tasks.Tasks } fails { VerifyError } {
+    try {
+        std.tasks.sleep(std.time.millis(0))?
+    } catch {
+        std.tasks.Cancelled { .. } => fail VerifyError.Cancelled,
+    }
+}
+
+priv fn verify_read(fd: std.os.Fd, at: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { VerifyError } {
+    try {
+        std.sys.Fs.read_at(fd, at, VERIFY_CHUNK, mut into)?
+    } catch {
+        e => fail VerifyError.Io { detail: io_text(e) },
+    }
+}

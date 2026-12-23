@@ -1,0 +1,16 @@
+namespace installer
+
+pub const INSTALLER_VERSION: str = "0.1.0"
+pub const DEFAULT_REPO: str = "anomalyco/blood"
+
+/// Newest Blood version the glibc and CPU thresholds in `checks.blood` were compared with.
+pub const CHECKED_THROUGH: str = "0.0.19"
+
+/// The repository hemo's own releases come from. The release workflow refuses to publish while
+/// this is not the repository it runs in.
+pub const HEMO_REPO: str = "NovusEdge/hemo"
+
+/// Its dev-profile standard library does not link, so `blood run` and `blood test` need --release.
+pub const DEV_LINK_FAULT_VERSION: str = "0.0.19"
+
+pub const MAX_ARCHIVE_BYTES: u64 = 536_870_912

@@ -1,0 +1,46 @@
+namespace installer
+
+priv fn plain_write_failure(line: str) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+/// A closed stdout must not fail an install, so the write error is dropped.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = plain_write_failure(terminal.sanitize(line))
+}
+
+pub fn warn(text: str) needs { std.sys.Stdio } {
+    let shown = terminal.sanitize(text)
+    std.sys.Stdio.eprintln("hemo: warning: $shown")
+}
+
+pub layer PlainReporter: Reporter needs { std.sys.Stdio } {
+    fn emit(move event: Event) {
+        match event {
+            .Started { step } => {
+                // The job words the download itself, as a Notice naming the file.
+                if step != Step.Download {
+                    let label = Step.label(step)
+                    say("$label...")
+                }
+            }
+            .Skipped { step, reason } => {
+                let label = Step.label(step)
+                say("$label: $reason")
+            }
+            .Resolved { .. } => (),
+            .Waiting { reason } => say(reason),
+            .Notice { line } => say(line),
+            .Warned { message } => warn(message),
+            .Progress { .. } => (),
+            .Done { .. } => (),
+            // `main` prints the error.
+            .Failed { .. } => (),
+        }
+    }
+}

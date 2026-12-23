@@ -1,0 +1,294 @@
+namespace installer
+
+@derive(Eq, Show, Copy)
+pub enum Libc { Glibc, Musl, Unknown }
+
+pub struct MachineFacts {
+    libc: Libc
+    glibc: Option<str>
+    cpu_flags: Option<Vec<str>>
+    /// `.None` when no compiler was found, `.Some("")` when its version could not be read.
+    compiler: Option<str>
+    macos: Option<str>
+    has_xcode_tools: bool
+}
+
+priv const CHECKS_X64_FLAGS: [str; 3] = ["avx2", "bmi2", "fma"]
+priv const CHECKS_ARM64_FLAGS: [str; 2] = ["asimddp", "atomics"]
+priv const CHECKS_PROBE_LIMIT_MS: u64 = 5_000
+
+/// A probe that fails, times out or is cancelled leaves its fact unknown; the job's next
+/// checkpoint is what stops a cancelled install.
+pub fn probe_machine(host: Host, env: HostEnv) -> MachineFacts needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    if host == .MacArm64 {
+        // No compiler probe: `clang` without the Xcode tools opens an install dialog.
+        return MachineFacts {
+            libc: .Unknown,
+            glibc: .None,
+            cpu_flags: .None,
+            compiler: .None,
+            macos: checks_macos_version(env),
+            has_xcode_tools: checks_stdout("xcode-select", "-p", env) is .Some(_),
+        }
+    }
+    MachineFacts {
+        libc: checks_libc(host),
+        glibc: checks_glibc_version(env),
+        cpu_flags: checks_host_cpu(host),
+        compiler: checks_compiler(env),
+        macos: .None,
+        has_xcode_tools: false,
+    }
+}
+
+/// The warnings for this machine; `Unmet` when Blood `version` (`X.Y.Z`, not `latest`) cannot
+/// run on it.
+pub fn judge_machine(facts: MachineFacts, host: Host, version: str) -> Vec<str> fails { CheckError } {
+    let reasons: Vec<str> = []
+    let warnings: Vec<str> = []
+    if host == .MacArm64 {
+        checks_judge_macos(facts, mut warnings)
+        return warnings
+    }
+    checks_judge_libc(facts, version, mut reasons, mut warnings)
+    checks_judge_cpu(facts, host, version, mut reasons, mut warnings)
+    checks_judge_compiler(facts, mut warnings)
+    if !reasons.is_empty() { fail .Unmet { reasons } }
+    warnings
+}
+
+/// Where zsh reads its start-up files, which `/etc/zshenv` or `~/.zshenv` may move, so only zsh
+/// itself can say. Those files may print, hence the last line.
+pub fn zsh_dotdir(env: HostEnv) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    let .Some(out) = checks_stdout(env.shell, "-c", env, "print -r -- $${ZDOTDIR:-$$HOME}") else { return .None }
+    let answer = ""
+    for line in out.lines() {
+        if !line.is_empty() { answer = line.clone() }
+    }
+    if !answer.starts_with("/") || !checks_is_directory(answer) { return .None }
+    .Some(answer)
+}
+
+/// The thresholds are facts about the versions up to `CHECKED_THROUGH`. For a newer Blood they
+/// may be stale, so they only warn and the smoke test decides.
+priv fn checks_place(text: str, version: str, mut reasons: Vec<str>, mut warnings: Vec<str>) {
+    if is_newer(version, CHECKED_THROUGH) { warnings.push(text.clone()) } else { reasons.push(text.clone()) }
+}
+
+priv fn checks_judge_libc(facts: MachineFacts, version: str, mut reasons: Vec<str>, mut warnings: Vec<str>) {
+    // Not placed by version: no Blood release ships a musl build.
+    if facts.libc == .Musl {
+        reasons.push("this system uses musl; Blood needs glibc 2.27 or newer")
+        return
+    }
+    let .Some(glibc) = facts.glibc else {
+        warnings.push("the glibc version could not be determined")
+        return
+    }
+    let .Some(number) = checks_major_minor(glibc) else {
+        warnings.push("the glibc version could not be determined")
+        return
+    }
+    if number < 2_027 {
+        checks_place("glibc $glibc found; Blood $version needs 2.27 or newer", version, mut reasons, mut warnings)
+    } else if number < 2_029 {
+        warnings.push("glibc $glibc found; native tests that need their own directory fail below 2.29")
+    }
+}
+
+priv fn checks_judge_cpu(facts: MachineFacts, host: Host, version: str, mut reasons: Vec<str>, mut warnings: Vec<str>) {
+    let .Some(flags) = facts.cpu_flags else {
+        warnings.push("the CPU features could not be determined")
+        return
+    }
+    let needed: Vec<str> = []
+    if host == .LinuxArm64 {
+        for flag in CHECKS_ARM64_FLAGS { needed.push(flag.clone()) }
+    } else {
+        for flag in CHECKS_X64_FLAGS { needed.push(flag.clone()) }
+    }
+    let missing: Vec<str> = []
+    for flag in needed {
+        if !flags.contains(flag) { missing.push(flag.clone()) }
+    }
+    if missing.is_empty() { return }
+    let text = "the CPU lacks ${std.text.join(missing, " ")}; Blood $version needs ${std.text.join(needed, " ")}"
+    checks_place(text, version, mut reasons, mut warnings)
+}
+
+priv fn checks_judge_compiler(facts: MachineFacts, mut warnings: Vec<str>) {
+    let .Some(compiler) = facts.compiler else {
+        warnings.push("clang was not found; Blood needs clang 16 or newer to build programs")
+        return
+    }
+    let .Some(number) = checks_major_minor(compiler) else {
+        warnings.push("the clang version could not be determined")
+        return
+    }
+    if number < 16_000 { warnings.push("clang $compiler found; Blood needs 16 or newer to build programs") }
+}
+
+priv fn checks_judge_macos(facts: MachineFacts, mut warnings: Vec<str>) {
+    checks_judge_macos_version(facts, mut warnings)
+    if !facts.has_xcode_tools {
+        warnings.push("the Xcode command line tools are missing; run xcode-select --install")
+    }
+}
+
+priv fn checks_judge_macos_version(facts: MachineFacts, mut warnings: Vec<str>) {
+    let .Some(macos) = facts.macos else {
+        warnings.push("the macOS version could not be determined")
+        return
+    }
+    let .Some(number) = checks_major_minor(macos) else {
+        warnings.push("the macOS version could not be determined")
+        return
+    }
+    if number < 15_000 { warnings.push("macOS $macos found; Blood needs 15 or newer") }
+}
+
+/// `major * 1000 + minor`, so that 2.9 orders before 2.27.
+priv fn checks_major_minor(version: str) -> Option<u64> {
+    let parts = version.split(".")
+    let .Some(major) = checks_number(parts[0]) else { return .None }
+    if parts.len() == 1 { return .Some(major * 1_000) }
+    let .Some(minor) = checks_number(parts[1]) else { return .None }
+    .Some(major * 1_000 + minor)
+}
+
+// The bound keeps `major * 1000` from trapping on a garbled version.
+priv fn checks_number(text: str) -> Option<u64> {
+    try {
+        let number = std.num.parse_u64(text)?
+        if number < 1_000_000 { .Some(number) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn checks_version_word(word: str) -> Option<str> {
+    if word.is_empty() || word.byte(0) < '0' || word.byte(0) > '9' { return .None }
+    .Some(word.clone())
+}
+
+priv fn checks_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in line.replace("\t", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+/// `ldd (<vendor>) 2.39`: the version ends the first line, whatever the vendor text holds.
+priv fn checks_ldd_version(output: str) -> Option<str> {
+    let lines = output.lines()
+    if lines.is_empty() { return .None }
+    let words = checks_words(lines[0])
+    if words.is_empty() { return .None }
+    checks_version_word(words[words.len() - 1])
+}
+
+priv fn checks_getconf_version(output: str) -> Option<str> {
+    let words = checks_words(output.trim())
+    if words.len() != 2 || words[0] != "glibc" { return .None }
+    checks_version_word(words[1])
+}
+
+/// `<vendor> clang version 18.1.3 (<build>)`.
+priv fn checks_clang_version(output: str) -> Option<str> {
+    let lines = output.lines()
+    if lines.is_empty() { return .None }
+    let words = checks_words(lines[0])
+    for i in 2..words.len() {
+        if words[i - 2] == "clang" && words[i - 1] == "version" { return checks_version_word(words[i]) }
+    }
+    .None
+}
+
+/// The words after `key :` on its first line in `/proc/cpuinfo`; every core repeats it.
+priv fn checks_cpu_words(text: str, key: str) -> Option<Vec<str>> {
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() == 2 && parts[0].trim() == key { return .Some(checks_words(parts[1])) }
+    }
+    .None
+}
+
+priv fn checks_command(program: str, arg: str, env: HostEnv) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, arg)
+    cmd.env = .Some(env.entries.clone())
+    cmd
+}
+
+/// The stdout of a probe that ran and exited 0. `script` is the argument after `-c`.
+priv fn checks_stdout(program: str, arg: str, env: HostEnv, script: str = "") -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    let cmd = checks_command(program, arg, env)
+    if !script.is_empty() { std.sys.arg(mut cmd, script) }
+    try {
+        let out = run_child(cmd, ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
+        if exit_number(out.status) == 0 { .Some(out.stdout.clone()) } else { .None }
+    } catch {
+        ChildError.NotFound { .. } => .None,
+        ChildError.TimedOut { .. } => .None,
+        ChildError.Io { .. } => .None,
+        ChildError.Cancelled => .None,
+    }
+}
+
+// Apart from `checks_stdout` because a missing compiler and an unreadable one warn differently.
+priv fn checks_compiler(env: HostEnv) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    let program = env.blood_cc.clone() ?? "clang"
+    let cmd = checks_command(program, "--version", env)
+    try {
+        let out = run_child(cmd, ChildRun { limit_ms: .Some(CHECKS_PROBE_LIMIT_MS) })?
+        if exit_number(out.status) != 0 { return .Some("") }
+        .Some(checks_clang_version(out.stdout) ?? "")
+    } catch {
+        ChildError.NotFound { .. } => .None,
+        ChildError.TimedOut { .. } => .Some(""),
+        ChildError.Io { .. } => .Some(""),
+        ChildError.Cancelled => .Some(""),
+    }
+}
+
+// A glibc loader wins because a glibc host may also carry musl's.
+priv fn checks_libc(host: Host) -> Libc needs { std.sys.Fs } {
+    let glibc_loader = if host == .LinuxArm64 { "/lib/ld-linux-aarch64.so.1" } else { "/lib64/ld-linux-x86-64.so.2" }
+    let musl_loader = if host == .LinuxArm64 { "/lib/ld-musl-aarch64.so.1" } else { "/lib/ld-musl-x86_64.so.1" }
+    if checks_file_exists(glibc_loader) { return .Glibc }
+    if checks_file_exists(musl_loader) { return .Musl }
+    .Unknown
+}
+
+priv fn checks_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn checks_is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn checks_glibc_version(env: HostEnv) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    if checks_stdout("getconf", "GNU_LIBC_VERSION", env) is .Some(out) {
+        if checks_getconf_version(out) is .Some(version) { return .Some(version.clone()) }
+    }
+    let .Some(out) = checks_stdout("ldd", "--version", env) else { return .None }
+    checks_ldd_version(out)
+}
+
+priv fn checks_macos_version(env: HostEnv) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    let .Some(out) = checks_stdout("sw_vers", "-productVersion", env) else { return .None }
+    checks_version_word(out.trim())
+}
+
+priv fn checks_host_cpu(host: Host) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let key = if host == .LinuxArm64 { "Features" } else { "flags" }
+    try {
+        checks_cpu_words(std.sys.Fs.read_text("/proc/cpuinfo")?, key)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}

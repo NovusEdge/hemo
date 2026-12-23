@@ -1,0 +1,156 @@
+namespace installer
+
+priv fn default_toolchain(root: str, version: str, has_dev: bool) needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    let dir = "$root/toolchains/v$version"
+    std.sys.Fs.make_dir_all(dir)?
+    default_executable("$dir/blood")?
+    if has_dev { default_executable("$dir/blood-dev")? }
+}
+
+priv fn default_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    std.sys.write_text(path, "")?
+    set_path_mode(path, 0o755)?
+}
+
+priv fn default_failure(root: str, version: str) -> Option<DefaultError> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Reporter } {
+    try {
+        set_default(root, version)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "the links are relative and a stale blood-dev goes away" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", true)?
+        default_toolchain(r, "0.0.100", false)?
+        set_default(r, "0.0.99")?
+        assert std.sys.Fs.read_link("$r/default")? == "toolchains/v0.0.99"
+        assert std.sys.Fs.read_link("$r/bin/blood")? == "../default/blood"
+        assert std.sys.Fs.read_link("$r/bin/blood-dev")? == "../default/blood-dev"
+        set_default(r, "0.0.100")?
+        assert std.sys.Fs.read_link("$r/default")? == "toolchains/v0.0.100"
+        assert std.sys.Fs.list("$r/bin")?.len() == 1
+    }
+}
+
+test "a real file at any link path is left alone and default does not move" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for taken in ["bin/blood", "bin/blood-dev", "default"] {
+            let dir = std.r#test.TempDir.with_prefix("default")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let r = dir.path().clone()
+            default_toolchain(r, "0.0.99", true)?
+            std.sys.Fs.make_dir_all("$r/bin")?
+            std.sys.write_text("$r/$taken", "GUARD")?
+            let failure = default_failure(r, "0.0.99")
+            assert failure is .Some(.NotASymlink { path }) && path == "$r/$taken"
+            assert std.sys.Fs.read_text("$r/$taken")? == "GUARD"
+            assert taken == "default" || !std.sys.Fs.exists("$r/default")?
+            assert taken == "bin/blood" || !std.sys.Fs.exists("$r/bin/blood")?
+        }
+    }
+}
+
+test "a temporary link left by a killed run is replaced and a real file there is kept" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", false)?
+        let staged = "$r/default.new-${std.sys.Process.pid()}"
+        std.sys.Fs.symlink("nowhere", staged)?
+        set_default(r, "0.0.99")?
+        assert std.sys.Fs.read_link("$r/default")? == "toolchains/v0.0.99"
+        assert !std.sys.Fs.exists(staged)?
+        std.sys.write_text(staged, "GUARD")?
+        let failure = default_failure(r, "0.0.99")
+        assert failure is .Some(.NotASymlink { path }) && path == staged
+        assert std.sys.Fs.read_text(staged)? == "GUARD"
+    }
+}
+
+priv fn default_set_silently(root: str, version: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    provide { SilentReporter } {
+        let _ = default_failure(root, version)
+    }
+}
+
+priv fn default_let_it_wait() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(500))?
+}
+
+test "no link moves while blood update holds the default lock" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", false)?
+        let held = acquire_lock("$r/.default.lock", LockRule { directory_means_held: false, wait_ms: 1000 })?
+        scope {
+            let waiting = fork { default_set_silently(r, "0.0.99") }
+            // `?` here would leave the linear task unconsumed.
+            let settled = try default_let_it_wait()
+            let moved = try std.sys.Fs.exists("$r/bin")
+            std.sys.Fs.close_quiet(move held)
+            std.tasks.Task.join_ok(move waiting)
+            assert settled.is_ok()
+            assert moved is .Ok(false)
+        }
+        assert std.sys.Fs.read_link("$r/default")? == "toolchains/v0.0.99"
+    }
+}
+
+test "default is the last link to move" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", true)?
+        // A file where `default`'s temporary link goes makes that one swap fail.
+        std.sys.write_text("$r/default.new-${std.sys.Process.pid()}", "GUARD")?
+        assert default_failure(r, "0.0.99") is .Some(.NotASymlink { .. })
+        assert std.sys.Fs.read_link("$r/bin/blood")? == "../default/blood"
+        assert std.sys.Fs.read_link("$r/bin/blood-dev")? == "../default/blood-dev"
+        assert !std.sys.Fs.exists("$r/default")?
+    }
+}
+
+test "a symlinked bin directory is refused" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = dir.path().clone()
+        default_toolchain(r, "0.0.99", false)?
+        std.sys.Fs.make_dir_all("$r/elsewhere")?
+        std.sys.Fs.symlink("elsewhere", "$r/bin")?
+        assert default_failure(r, "0.0.99") is .Some(.SymlinkedDir { .. })
+        assert std.sys.Fs.list("$r/elsewhere")?.is_empty()
+    }
+}
+
+test "another blood ahead on PATH is named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        for d in ["home/.local/bin", "r/bin", "r/real", "other"] {
+            std.sys.Fs.make_dir_all("$t/$d")?
+        }
+        default_executable("$t/home/.local/bin/blood")?
+        default_executable("$t/r/real/blood")?
+        default_executable("$t/other/blood")?
+        std.sys.Fs.symlink("../real/blood", "$t/r/bin/blood")?
+        let home: Option<str> = .Some("$t/home")
+        let old_note = "Note: $t/home/.local/bin/blood already exists and may shadow this install; remove it or put $t/r/bin first in PATH."
+        assert shadow_notes("$t/r", home, "$t/r/bin") == [old_note.clone()]
+        assert shadow_notes("$t/r", home, "$t/home/.local/bin:$t/r/bin") == [old_note.clone()]
+        let ahead = shadow_notes("$t/r", .None, "$t/other:$t/r/bin")
+        assert ahead == ["Note: $t/other/blood comes first on PATH and shadows $t/r/bin/blood."]
+        assert shadow_notes("$t/r", .None, "$t/r/bin:$t/other").is_empty()
+    }
+}

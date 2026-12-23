@@ -1,0 +1,79 @@
+namespace installer
+
+// The variables install.sh:465 unsets or overrides.
+priv const SMOKE_REPLACED: [str; 7] = ["BLOOD_DB", "BLOOD_HOME", "BLOOD_STD_STORE", "BLOOD_TOOLCHAIN", "BLOOD_TOOLCHAIN_AUTO", "BLOOD_CALLS", "TMPDIR"]
+
+/// `entries` as the staged binary sees them: pinned to itself, scratch files in `work`.
+pub fn smoke_env(entries: [str], work: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        let replaced = false
+        for name in SMOKE_REPLACED {
+            if e.starts_with("$name=") { replaced = true }
+        }
+        if !replaced { out.push(e.clone()) }
+    }
+    out.push("TMPDIR=$work")
+    out.push("BLOOD_TOOLCHAIN=local")
+    out.push("BLOOD_TOOLCHAIN_AUTO=0")
+    out.push("BLOOD_CALLS=off")
+    out
+}
+
+/// `stage` and `work` are absolute physical paths.
+pub struct SmokeRun { stage: str, version: str, work: str }
+
+/// Fails unless `<stage>/blood --version` runs and names `run.version`. There is no time limit,
+/// as in install.sh; a cancel stops the child.
+pub fn smoke_test(run: SmokeRun, entries: [str], suspects: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { SmokeError } {
+    let stage = run.stage.clone()
+    let cmd = std.sys.command("$stage/blood")
+    std.sys.arg(mut cmd, "--version")
+    std.sys.in_dir(mut cmd, run.work)
+    cmd.env = .Some(smoke_env(entries, run.work))
+    let out = smoke_run(cmd, suspects)?
+
+    let exit = exit_number(out.status)
+    if exit != 0 {
+        let stderr = out.stderr.trim()
+        let detail = if stderr.is_empty() { out.stdout.trim() } else { stderr }
+        fail .RunFailed { exit, detail: detail.clone(), suspects: smoke_owned(suspects) }
+    }
+    let first = smoke_first_line(out.stdout)
+    let version = run.version.clone()
+    let want = "blood $version"
+    if first != want && !first.starts_with("$want ") {
+        fail .WrongOutput { line: first.clone() }
+    }
+}
+
+priv fn smoke_run(cmd: std.sys.Command, suspects: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { SmokeError } {
+    try {
+        run_child(cmd, ChildRun {})?
+    } catch {
+        // The staged file exists, so these mean the system refused to start it (a `noexec`
+        // mount, a missing loader). 126 is the shell's status for that.
+        ChildError.NotFound { program } => fail .RunFailed {
+            exit: 126,
+            detail: io_text(std.sys.io(std.sys.IoKind.NotFound, program)),
+            suspects: smoke_owned(suspects),
+        },
+        ChildError.Io { detail } => fail .RunFailed { exit: 126, detail: detail.clone(), suspects: smoke_owned(suspects) },
+        // Unreachable without a `limit_ms`.
+        ChildError.TimedOut { program } => fail .Io { detail: "$program did not finish in time" },
+        ChildError.Cancelled => fail .Cancelled,
+    }
+}
+
+priv fn smoke_first_line(stdout: str) -> str {
+    for line in stdout.lines() {
+        return line.clone()
+    }
+    ""
+}
+
+priv fn smoke_owned(suspects: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in suspects { out.push(s.clone()) }
+    out
+}

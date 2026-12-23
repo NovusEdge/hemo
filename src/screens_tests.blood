@@ -1,0 +1,449 @@
+namespace installer
+
+priv fn screens_facts(installed: str = "", on_path: bool = false) -> RootFacts {
+    RootFacts {
+        root: "/home/u/.blood",
+        installed: if installed.is_empty() { .None } else { .Some(installed.clone()) },
+        startup: .Append { file: "/home/u/.zshrc", line: "x" },
+        on_path,
+    }
+}
+
+priv fn screens_base() -> Options {
+    Options { version: "latest", repo: "anomalyco/blood", root: .None, local: .None, set_default: true, plain: false, path_choice: .Ask, skip_checks: false }
+}
+
+priv fn screens_at(installed: str = "") -> Screens { Screens.new(screens_base(), screens_facts(installed), "/home/u") }
+
+priv fn screens_press(mut s: Screens, code: u32) -> tui.Action {
+    screens_event(mut s, terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }, [])
+}
+
+priv fn screens_type(mut s: Screens, text: str) {
+    for i in 0..text.len() { let _ = screens_press(mut s, text.byte(i).to_u32()) }
+}
+
+priv fn screens_labels(s: Screens) -> Vec<str> { [screens_choice_label(s, c) for c in screens_menu(s)] }
+
+priv fn screens_enter(mut s: Screens) { let _ = screens_press(mut s, terminal.KEY_ENTER) }
+
+priv fn screens_esc(mut s: Screens) { let _ = screens_press(mut s, terminal.KEY_ESCAPE) }
+
+/// Customize from the summary, which asks for the version list.
+priv fn screens_customize(mut s: Screens) { let _ = screens_press(mut s, '2') }
+
+/// Replaces the root field's text and submits it.
+priv fn screens_submit_root(mut s: Screens, text: str) {
+    s.root.set_text(text.clone())
+    screens_enter(mut s)
+}
+
+priv fn screens_asked_install(mut s: Screens) -> Option<Options> {
+    if screens_take_request(mut s) is .Some(.Install { options }) { return .Some(options.clone()) }
+    .None
+}
+
+priv fn screens_asked_root(mut s: Screens) -> Option<(u64, str)> {
+    if screens_take_request(mut s) is .Some(.Inspect { number, options }) {
+        let root = options.root.clone() ?? "none"
+        return .Some((number, root))
+    }
+    .None
+}
+
+priv fn screens_asked_versions(mut s: Screens) -> bool {
+    screens_take_request(mut s) is .Some(.Versions)
+}
+
+priv fn screens_version_case(options_version: str, installed: str, latest: Option<str>, waiting: bool) -> PanelRow {
+    let options = screens_base()
+    options.version = options_version.clone()
+    let s = Screens.new(options, screens_facts(installed), "/home/u")
+    if !waiting { screens_latest(mut s, latest.clone()) }
+    screens_rows(s)[0].clone()
+}
+
+priv fn screens_expect_version(row: PanelRow, value: str, short: str) {
+    assert row.value == value
+    assert row.short == short
+}
+
+test "Enter on the summary asks for the install with everything on" {
+    let s = screens_at()
+    screens_enter(mut s)
+    let .Some(options) = screens_asked_install(mut s) else { assert false; return }
+    assert options.root == .Some("/home/u/.blood")
+    assert options.set_default
+    assert options.path_choice == .Edit
+    assert !options.reinstall
+    assert s.place == .Installing
+}
+
+test "q, Esc and the third choice cancel with 130" {
+    for key in [terminal.KEY_ESCAPE, 'q', '3'] {
+        let s = screens_at()
+        let action = screens_press(mut s, key)
+        assert action == .Quit
+        assert s.code == .Some(130)
+    }
+}
+
+test "the first choice follows what is installed and what is latest" {
+    assert screens_labels(screens_at())[0] == "Proceed with standard installation"
+    let older = screens_at("0.0.19")
+    screens_latest(mut older, .Some("v0.0.20"))
+    assert screens_labels(older)[0] == "Update to 0.0.20"
+    let equal = screens_at("0.0.20")
+    screens_latest(mut equal, .Some("0.0.20"))
+    assert screens_labels(equal)[0] == "Nothing to do, exit"
+    let newer = screens_at("0.0.21")
+    screens_latest(mut newer, .Some("0.0.20"))
+    assert screens_labels(newer)[0] == "Nothing to do, exit"
+    let options = screens_base()
+    options.set_default = false
+    let no_default = Screens.new(options,screens_facts(), "/home/u")
+    assert screens_labels(no_default)[0] == "Proceed with installation"
+}
+
+test "a current version adds a fourth choice and moves none of the others" {
+    let equal = screens_at("0.0.20")
+    let before = screens_labels(equal)
+    screens_latest(mut equal, .Some("0.0.20"))
+    let after = screens_labels(equal)
+    assert before.len() == 3
+    assert after.len() == 4
+    assert after[1] == before[1] && after[2] == before[2]
+    assert after[3] == "Reinstall 0.0.20"
+    let newer = screens_at("0.0.21")
+    screens_latest(mut newer, .Some("0.0.20"))
+    assert screens_labels(newer)[3] == "Install 0.0.20"
+    let _ = screens_press(mut newer, '3')
+    assert newer.code == .Some(130)
+    screens_customize(mut equal)
+    assert equal.place == .Version
+}
+
+test "the mark stays where it is when the latest version arrives" {
+    let s = screens_at("0.0.20")
+    let _ = screens_press(mut s, terminal.KEY_DOWN)
+    screens_latest(mut s, .Some("0.0.20"))
+    assert s.selected == 1
+}
+
+test "Nothing to do exits with 0, and Reinstall sets the flag" {
+    let done = screens_at("0.0.20")
+    screens_latest(mut done, .Some("0.0.20"))
+    let action = screens_press(mut done, terminal.KEY_ENTER)
+    assert action == .Quit
+    assert done.code == .Some(0)
+    let again = screens_at("0.0.20")
+    screens_latest(mut again, .Some("0.0.20"))
+    let _ = screens_press(mut again, '4')
+    let .Some(options) = screens_asked_install(mut again) else { assert false; return }
+    assert options.reinstall
+    assert options.version == "0.0.20"
+}
+
+test "every version text has its short form" {
+    screens_expect_version(screens_version_case("latest", "", .None, true), "latest (checking...)", "latest (checking...)")
+    screens_expect_version(screens_version_case("latest", "", .Some("0.0.20"), false), "0.0.20 (latest)", "0.0.20 (latest)")
+    screens_expect_version(screens_version_case("latest", "", .None, false), "latest (could not check)", "latest (could not check)")
+    screens_expect_version(screens_version_case("latest", "0.0.19", .None, true), "installed 0.0.19, checking for updates", "0.0.19, checking...")
+    screens_expect_version(screens_version_case("latest", "0.0.19", .Some("0.0.20"), false), "installed 0.0.19 → latest 0.0.20", "0.0.19 → 0.0.20")
+    screens_expect_version(screens_version_case("latest", "0.0.19", .None, false), "installed 0.0.19, latest unknown", "0.0.19, latest unknown")
+    screens_expect_version(screens_version_case("latest", "0.0.20", .Some("0.0.20"), false), "installed 0.0.20, the latest version", "0.0.20 (latest)")
+    screens_expect_version(screens_version_case("latest", "0.0.21", .Some("0.0.20"), false), "installed 0.0.21, newer than latest 0.0.20", "0.0.21, newer than 0.0.20")
+    screens_expect_version(screens_version_case("0.0.18", "", .Some("0.0.20"), false), "0.0.18", "0.0.18")
+    screens_expect_version(screens_version_case("0.0.18", "0.0.18", .None, true), "0.0.18", "0.0.18")
+    screens_expect_version(screens_version_case("0.0.18", "0.0.19", .None, false), "installed 0.0.19 → 0.0.18", "0.0.19 → 0.0.18")
+    screens_expect_version(screens_version_case("v0.0.19", "0.0.19", .None, false), "0.0.19", "0.0.19")
+    screens_expect_version(screens_version_case("v0.0.18", "", .None, false), "0.0.18", "0.0.18")
+}
+
+test "a repository that is not the default is named" {
+    let options = screens_base()
+    options.repo = "o/r"
+    let s = Screens.new(options,screens_facts(), "/home/u")
+    screens_expect_version(screens_rows(s)[0].clone(), "latest (checking...) from o/r", "latest (checking...) from o/r")
+}
+
+test "Customize asks four questions and comes back with Proceed" {
+    let s = screens_at("0.0.20")
+    screens_latest(mut s, .Some("0.0.20"))
+    screens_customize(mut s)
+    assert s.place == .Version
+    screens_enter(mut s)
+    assert s.place == .Root
+    screens_enter(mut s)
+    let .Some((number, _)) = screens_asked_root(mut s) else { assert false; return }
+    screens_inspected(mut s, number, screens_facts("0.0.20"))
+    assert s.place == .SetDefault
+    screens_enter(mut s)
+    assert s.place == .AddPath
+    screens_enter(mut s)
+    assert s.place == .Summary
+    assert screens_labels(s)[0] == "Proceed with installation"
+    assert s.selected == 0
+}
+
+test "question marks follow the place" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    let rows = screens_rows(s)
+    assert rows[0].mark == .Answered
+    assert rows[1].mark == .Current
+    assert rows[2].mark == .Pending
+    assert rows[3].mark == .Pending
+}
+
+test "Esc goes back one question and drops only the edit in hand" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_versions(mut s, .Some(["0.0.20"]))
+    let _ = screens_press(mut s, terminal.KEY_DOWN)
+    screens_enter(mut s)
+    assert s.place == .Root
+    screens_type(mut s, "x")
+    screens_esc(mut s)
+    assert s.place == .Version
+    screens_esc(mut s)
+    assert s.place == .Summary
+    assert screens_options(s).version == "0.0.20"
+    screens_customize(mut s)
+    screens_enter(mut s)
+    assert s.root.text() == "~/.blood"
+}
+
+test "an archive has no version question" {
+    let options = screens_base()
+    options.version = "0.0.19"
+    options.local = .Some(LocalArchive { archive: "a.tar.gz", checksums: "SHA256SUMS.txt" })
+    let s = Screens.new(options, screens_facts(), "/home/u")
+    screens_customize(mut s)
+    assert s.place == .Root
+    screens_esc(mut s)
+    assert s.place == .Summary
+}
+
+test "the PATH question is skipped when it has no effect" {
+    let off = screens_at()
+    screens_reach_set_default(mut off, screens_facts())
+    let _ = screens_press(mut off, terminal.KEY_LEFT)
+    screens_enter(mut off)
+    assert off.place == .Summary
+
+    let present = screens_at()
+    screens_reach_set_default(mut present, screens_facts("", true))
+    screens_enter(mut present)
+    assert present.place == .Summary
+
+    let by_hand = screens_at()
+    let facts = screens_facts()
+    facts.startup = .PrintOnly { line: "x", reason: "" }
+    screens_reach_set_default(mut by_hand, move facts)
+    screens_enter(mut by_hand)
+    assert by_hand.place == .Summary
+}
+
+priv fn screens_reach_set_default(mut s: Screens, move facts: RootFacts) {
+    screens_customize(mut s)
+    screens_enter(mut s)
+    screens_enter(mut s)
+    let .Some((number, _)) = screens_asked_root(mut s) else { assert false; return }
+    screens_inspected(mut s, number, move facts)
+    assert s.place == .SetDefault
+}
+
+priv fn screens_expect_row(rows: Vec<PanelRow>, at: u64, value: str, is_changed: bool) {
+    assert rows[at].value == value
+    assert rows[at].is_changed == is_changed
+}
+
+test "preset options show as answers" {
+    let preset = screens_base()
+    preset.version = "0.0.18"
+    preset.set_default = false
+    preset.path_choice = .Leave
+    let rows = screens_rows(Screens.new(preset,screens_facts(), "/home/u"))
+    screens_expect_row(rows, 0, "0.0.18", true)
+    screens_expect_row(rows, 1, "~/.blood", false)
+    screens_expect_row(rows, 2, "no", true)
+    screens_expect_row(rows, 3, "no", false)
+
+    let elsewhere = screens_base()
+    elsewhere.path_choice = .Leave
+    let facts = screens_facts()
+    facts.root = "/opt/b"
+    let moved = screens_rows(Screens.new(elsewhere,move facts, "/home/u"))
+    screens_expect_row(moved, 0, "latest (checking...)", false)
+    screens_expect_row(moved, 1, "/opt/b", true)
+    screens_expect_row(moved, 2, "yes", false)
+    screens_expect_row(moved, 3, "no", true)
+}
+
+test "the list arrives while Type a version is marked" {
+    let s = screens_at()
+    screens_customize(mut s)
+    let _ = screens_press(mut s, terminal.KEY_DOWN)
+    assert s.selected == 1
+    screens_versions(mut s, .Some(["0.0.20", "0.0.19"]))
+    assert screens_version_choices(s) == ["latest", "0.0.20", "0.0.19", "Type a version"]
+    assert s.selected == 3
+}
+
+test "a typed version is checked" {
+    let s = screens_at()
+    screens_customize(mut s)
+    let _ = screens_press(mut s, terminal.KEY_DOWN)
+    screens_enter(mut s)
+    assert s.is_typing
+    screens_type(mut s, "1.2")
+    screens_enter(mut s)
+    assert s.place == .Version
+    assert s.note == message(.Release { cause: .BadVersion { version: "1.2" } })
+    s.typed.set_text("v0.0.18")
+    screens_enter(mut s)
+    assert s.place == .Root
+    assert screens_options(s).version == "0.0.18"
+}
+
+test "the list is asked for again after a failure" {
+    let s = screens_at()
+    screens_customize(mut s)
+    assert screens_asked_versions(mut s)
+    screens_esc(mut s)
+    screens_customize(mut s)
+    assert !screens_asked_versions(mut s)
+    screens_versions(mut s, .None)
+    assert s.note == "could not load the list of versions; type one instead"
+    screens_esc(mut s)
+    screens_customize(mut s)
+    assert screens_asked_versions(mut s)
+    assert s.note == "loading the list..."
+}
+
+test "a tilde means the home directory only before a slash" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    let _ = screens_take_request(mut s)
+    screens_submit_root(mut s, "~bob")
+    assert s.note == "only ~/ is understood here"
+    assert screens_take_request(mut s).is_none()
+    for (typed, root) in [("~", "/home/u"), ("~/b", "/home/u/b"), ("", "none")] {
+        screens_submit_root(mut s, typed)
+        assert s.note == "checking..."
+        let .Some((number, asked)) = screens_asked_root(mut s) else { assert false; return }
+        assert asked == root
+        screens_refused(mut s, number, "no")
+    }
+    let homeless = Screens.new(screens_base(), screens_facts(), "")
+    screens_customize(mut homeless)
+    screens_enter(mut homeless)
+    let _ = screens_take_request(mut homeless)
+    screens_submit_root(mut homeless, "~/b")
+    assert homeless.note == message(.Root { cause: .HomeUnset })
+}
+
+test "only the awaited answer counts" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    screens_enter(mut s)
+    let .Some((old, _)) = screens_asked_root(mut s) else { assert false; return }
+    screens_esc(mut s)
+    let facts = screens_facts()
+    facts.root = "/opt/b"
+    screens_inspected(mut s, old, move facts)
+    assert s.place == .Version
+    assert s.facts.root == "/home/u/.blood"
+    screens_enter(mut s)
+    screens_enter(mut s)
+    let late = screens_facts()
+    late.root = "/opt/b"
+    screens_inspected(mut s, old, move late)
+    screens_refused(mut s, old, "no")
+    assert s.place == .Root
+    assert s.note == "checking..."
+    assert s.facts.root == "/home/u/.blood"
+}
+
+test "a refused root stays on the question with the reason" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    screens_enter(mut s)
+    let .Some((first, _)) = screens_asked_root(mut s) else { assert false; return }
+    screens_refused(mut s, first, "toolchain root must not be '/'")
+    assert s.place == .Root
+    assert s.note == "toolchain root must not be '/'"
+    screens_enter(mut s)
+    let .Some((second, _)) = screens_asked_root(mut s) else { assert false; return }
+    assert second == first + 1
+}
+
+test "keys during a check do nothing but Esc" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    screens_enter(mut s)
+    let _ = screens_take_request(mut s)
+    screens_type(mut s, "abc")
+    screens_enter(mut s)
+    assert s.root.text() == "~/.blood"
+    assert screens_take_request(mut s).is_none()
+    screens_esc(mut s)
+    assert s.place == .Version
+}
+
+test "q is a letter in a text field" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    let action = screens_press(mut s, 'q')
+    assert action == .Redraw
+    assert s.root.text() == "~/.bloodq"
+    assert s.code.is_none()
+}
+
+priv fn screens_paste(mut s: Screens, text: str) {
+    let rx = std.bytes.of_str(text)
+    let span = std.bytes.Span { off: 0, len: rx.len().to_u32() }
+    let _ = screens_event(mut s, terminal.Event.Paste { span }, rx.view_of())
+}
+
+test "a pasted path lands on one line and submits nothing" {
+    let s = screens_at()
+    screens_customize(mut s)
+    screens_enter(mut s)
+    let _ = screens_take_request(mut s)
+    for (pasted, landed) in [("/opt/a b\n", "/opt/a b"), ("/opt/a\r\n", "/opt/a"), ("/opt/a \n\n", "/opt/a"), ("/opt/a\n  ", "/opt/a"), ("/opt/a\t", "/opt/a"), ("\n/opt/a", "/opt/a"), ("/opt/a\u{0}\n\u{c}", "/opt/a"), ("/opt/a\nb", "/opt/a b"), ("/opt/My ", "/opt/My "), (" dir", " dir")] {
+        s.root.set_text("")
+        screens_paste(mut s, pasted)
+        assert s.root.text() == landed
+    }
+    screens_paste(mut s, "/x\u{1b}[31my")
+    let text = s.root.text()
+    assert text.contains("/x")
+    assert !text.contains("\u{1b}")
+    assert screens_take_request(mut s).is_none()
+    assert s.place == .Root
+
+    let version = screens_at()
+    screens_customize(mut version)
+    let _ = screens_press(mut version, terminal.KEY_DOWN)
+    screens_enter(mut version)
+    screens_paste(mut version, "0.0.18\n")
+    assert version.typed.text() == "0.0.18"
+}
+
+test "keys during the install do nothing" {
+    let s = screens_at()
+    screens_start_install(mut s)
+    for key in [terminal.KEY_ENTER, 'q', terminal.KEY_ESCAPE] {
+        let action = screens_press(mut s, key)
+        assert action == .None
+    }
+    assert s.code.is_none()
+}

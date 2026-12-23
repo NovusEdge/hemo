@@ -1,0 +1,239 @@
+namespace installer
+
+priv fn screen_red() -> tui.Color { tui.Color.hex(0xdc1f3a) }
+priv fn screen_green() -> tui.Color { tui.Color.hex(0x3fb950) }
+priv fn screen_accent() -> tui.Color { tui.Color.hex(0xe6b450) }
+
+/// The full version texts need this many columns; cutting one could show another version.
+priv const SCREEN_WIDE_COLS: u16 = 64
+
+/// The width of the banner's longest row.
+priv const SCREEN_BANNER_COLS: u16 = 54
+
+priv const SCREEN_LIST_ROWS: u64 = 5
+
+priv fn screen_header(mut v: tui.View<Msg>) {
+    v.row(tui.Box {}) { v =>
+        v.text("▲ Blood", foreground: screen_red(), bold: true)
+        v.text("   hemo $INSTALLER_VERSION · unofficial installer", dim: true)
+    }
+}
+
+priv fn screen_banner_row(art: str, caption: str, mut v: tui.View<Msg>) {
+    v.row(tui.Box {}) { v =>
+        v.text(art, foreground: screen_red())
+        v.text(caption, dim: true)
+    }
+}
+
+priv fn screen_banner(mut v: tui.View<Msg>) {
+    screen_banner_row(" ▗▙▖   █▀▙ █   █▀█ █▀█ █▀▄", "", mut v)
+    screen_banner_row("▟███▙  █▄▟ █▄▄ █▄█ █▄█ █▄▀", "", mut v)
+    screen_banner_row("▜███▛", "  A stupidly fast language for building anything.", mut v)
+    screen_banner_row("", "  hemo $INSTALLER_VERSION · unofficial installer", mut v)
+}
+
+priv fn screen_panel(rows: [PanelRow], mut v: tui.View<Msg>) {
+    let is_wide = v.width() >= SCREEN_WIDE_COLS
+    v.col(tui.Box { width: .Fill, max_width: 70, border: .Rounded, border_color: screen_red(), padding: .x(1) }) { v =>
+        v.text("Current installation options", bold: true)
+        for row in rows {
+            v.row(tui.Box { width: .Fill }) { v =>
+                let glyph = match row.mark { .Current => "❯ ", .Answered => "✓ ", .Pending => "· ", .None => "  " }
+                v.text("$glyph${row.label}", width: .fixed(16))
+                // The version comes first in its row and the repository last.
+                v.text_untrusted(if is_wide { row.value } else { row.short }, width: .Fill, cut: if row.label == "Version" { .Right } else { .Middle }, bold: row.mark is .Current)
+                if row.is_changed { v.text(" *") }
+            }
+        }
+    }
+}
+
+priv fn screen_blank(mut v: tui.View<Msg>) { v.text("") }
+
+priv fn screen_hints(hints: str, mut v: tui.View<Msg>) {
+    v.text("  $hints", dim: true)
+}
+
+priv fn screen_choice(label: str, is_marked: bool, mut v: tui.View<Msg>) {
+    if is_marked {
+        v.text_untrusted("  ❯ $label", foreground: screen_red(), bold: true)
+    } else {
+        v.text_untrusted("    $label")
+    }
+}
+
+priv fn screen_summary(s: Screens, mut v: tui.View<Msg>) {
+    if v.width() < SCREEN_BANNER_COLS { screen_header(mut v) } else { screen_banner(mut v) }
+    screen_panel(screens_rows(s), mut v)
+    screen_blank(mut v)
+    let choices = screens_menu(s)
+    for i in 0..choices.len() {
+        let label = screens_choice_label(s, choices[i])
+        screen_choice("${i + 1}) $label", i == s.selected, mut v)
+    }
+    screen_blank(mut v)
+    screen_hints("↑↓ choose   Enter confirm   q cancel", mut v)
+}
+
+/// What every question has above it.
+priv fn screen_question(s: Screens, number: u8, title: str, mut v: tui.View<Msg>) {
+    screen_header(mut v)
+    screen_panel(screens_rows(s), mut v)
+    screen_blank(mut v)
+    v.row(tui.Box {}) { v =>
+        v.text("  $number of 4  ", foreground: screen_accent())
+        v.text(title, bold: true)
+    }
+}
+
+/// A refusal can carry a long path, so it wraps.
+priv fn screen_note(s: Screens, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, padding: .x(2) }) { v => v.text_untrusted(s.note, width: .Fill, wrap: true) }
+}
+
+priv fn screen_version(mut s: Screens, mut v: tui.View<Msg>) {
+    screen_question(s, 1, "Which version?", mut v)
+    let choices = screens_version_choices(s)
+    let first = if s.selected < SCREEN_LIST_ROWS { 0 } else { s.selected - SCREEN_LIST_ROWS + 1 }
+    for i in first..first + SCREEN_LIST_ROWS {
+        if i >= choices.len() {
+            screen_blank(mut v)
+        } else if s.is_typing && i + 1 == choices.len() {
+            v.row(tui.Box { width: .Fill }) { v =>
+                v.text("  ❯ ", foreground: screen_red(), bold: true)
+                tui.text_input(mut v, "typed", mut s.typed, "", width: .Fill)
+            }
+        } else {
+            screen_choice(choices[i], i == s.selected, mut v)
+        }
+    }
+    screen_note(s, mut v)
+    screen_blank(mut v)
+    if s.is_typing {
+        screen_hints("Enter next   Esc back   Ctrl-C cancel", mut v)
+    } else {
+        screen_hints("↑↓ choose   Enter next   Esc back   q cancel", mut v)
+    }
+}
+
+priv fn screen_root_field(mut field: tui.TextInputState, mut v: tui.View<Msg>) {
+    tui.text_input_themed(mut v, "root", mut field, "", width: .fixed(48), border: .Rounded, padding: .x(1), border_color: screen_red())
+}
+
+priv fn screen_root(mut s: Screens, mut v: tui.View<Msg>) {
+    screen_question(s, 2, "Where should it go?", mut v)
+    screen_root_field(mut s.root, mut v)
+    screen_note(s, mut v)
+    screen_blank(mut v)
+    screen_hints("Enter next   Esc back   Ctrl-C cancel", mut v)
+}
+
+priv fn screen_yes_no(is_yes: bool, mut v: tui.View<Msg>) {
+    // Both states keep the cursor's two cells, so the options do not move when the choice flips.
+    v.row(tui.Box { gap: 4 }) { v =>
+        if is_yes {
+            v.text("  ❯ (●) Yes", foreground: screen_red(), bold: true)
+            v.text("  ( ) No", dim: true)
+        } else {
+            v.text("    ( ) Yes", dim: true)
+            v.text("❯ (●) No", foreground: screen_red(), bold: true)
+        }
+    }
+}
+
+priv fn screen_yes_no_end(s: Screens, mut v: tui.View<Msg>) {
+    screen_yes_no(s.is_yes, mut v)
+    screen_blank(mut v)
+    screen_hints("←→ switch   Enter next   Esc back   q cancel", mut v)
+}
+
+priv fn screen_set_default(s: Screens, mut v: tui.View<Msg>) {
+    screen_question(s, 3, "Make it the default toolchain?", mut v)
+    screen_yes_no_end(s, mut v)
+}
+
+priv fn screen_add_path(s: Screens, mut v: tui.View<Msg>) {
+    screen_question(s, 4, "Add blood to your PATH?", mut v)
+    if s.facts.startup is .Append { file, .. } {
+        let shown = screens_home_form(file, s.home)
+        v.text_untrusted("  Appends one line to $shown", width: .Fill, cut: .Middle)
+    }
+    screen_yes_no_end(s, mut v)
+}
+
+priv fn screen_result(first: str, took: str, location: str, next: str, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, max_width: 70, border: .Rounded, border_color: screen_green(), padding: .x(1) }) { v =>
+        v.row(tui.Box { width: .Fill }) { v =>
+            v.text_untrusted(first, foreground: screen_green(), bold: true)
+            v.text("  in $took", dim: true)
+        }
+        for (name, value) in [("Location  ", location.clone()), ("Next      ", next.clone())] {
+            v.row(tui.Box { width: .Fill }) { v =>
+                v.text(name, dim: true, width: .fixed(10))
+                v.text_untrusted(value, width: .Fill, cut: .Middle)
+            }
+        }
+    }
+}
+
+/// `path` as a shell reads it back, with `~` for the home directory where that stays unquoted.
+priv fn screen_shell_path(path: str, home: str) -> str {
+    let shown = screens_home_form(path, home)
+    if shown.starts_with("~/") {
+        let rest = shown[2..].clone()
+        if shellrc_word(rest) == rest { return shown }
+    }
+    shellrc_word(path)
+}
+
+/// A command that finds the new `blood` from the shell hemo was started in.
+priv fn screen_next_command(options: Options, facts: RootFacts, result: InstallResult, home: str) -> str {
+    if !options.set_default {
+        let binary = screen_shell_path("${facts.root}/toolchains/v${result.version}/blood", home)
+        return "$binary --version"
+    }
+    if facts.on_path { return "blood --version" }
+    if result.added_path {
+        if facts.startup is .Append { file, .. } {
+            let startup = screen_shell_path(file, home)
+            return "source $startup && blood --version"
+        }
+    }
+    let binary = screen_shell_path("${facts.root}/bin/blood", home)
+    "$binary --version"
+}
+
+priv fn screen_installed(s: Screens, result: InstallResult, mut v: tui.View<Msg>) {
+    let version = result.version.clone()
+    let first = if result.was_present { "✓ blood $version was already installed" } else { "✓ Installed blood $version" }
+    let took = "${result.took_ms / 1000}.${result.took_ms % 1000 / 100}s"
+    let location = screens_home_form("${s.facts.root}/toolchains/v$version", s.home)
+    let next = screen_next_command(screens_options(s), s.facts, result, s.home)
+    screen_result(first, took, location, next, mut v)
+}
+
+priv fn screen_installing(s: Screens, install: Screen, mut v: tui.View<Msg>) {
+    screen_header(mut v)
+    screen_panel(screens_rows(s), mut v)
+    draw_steps(install, mut v)
+    if Screen.result(install) is .Some(result) && v.height() >= BOXED_ROWS {
+        screen_installed(s, result, mut v)
+    } else {
+        draw_detail(install, mut v)
+    }
+}
+
+/// The whole frame for every place. `tui.run` may call it several times for one frame.
+pub fn draw_screens(mut s: Screens, install: Screen, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill }) { v =>
+        match s.place {
+            .Summary => screen_summary(s, mut v),
+            .Version => screen_version(mut s, mut v),
+            .Root => screen_root(mut s, mut v),
+            .SetDefault => screen_set_default(s, mut v),
+            .AddPath => screen_add_path(s, mut v),
+            .Installing => screen_installing(s, install, mut v),
+        }
+    }
+}

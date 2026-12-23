@@ -1,0 +1,287 @@
+namespace installer
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A reader that goes away (`| head -1`) must not kill an install halfway.
+        // Children get the default back: `SpawnOptions.piped()` resets SIGPIPE for them.
+        std.sys.Process.ignore_sigpipe()
+        let command = try { parse_command_line(std.os.args(), main_own_root())? } catch { e => return main_fail(.Input(e)) }
+        match move command {
+            .Help => {
+                say(USAGE)
+                0
+            }
+            .InstallerVersion => {
+                say("hemo $INSTALLER_VERSION")
+                0
+            }
+            .Install { options } => main_install(options),
+            .SelfUpdate => main_self_update(),
+            .SelfUninstall => main_self_uninstall(),
+        }
+    }
+}
+
+priv struct Shown { code: u8, error: Option<Error> }
+
+priv fn main_fail(e: Error) -> u8 needs { std.sys.Stdio } {
+    let text = message(e)
+    // Can carry bytes from a GitHub reply or curl's stderr, escape sequences included.
+    let shown = terminal.sanitize(text)
+    std.sys.Stdio.eprintln("hemo: $shown")
+    exit_code(e)
+}
+
+/// The root an installed hemo belongs to. `.None` when that is `$$HOME/.blood`, the default anyway:
+/// messages then keep the spelling the user knows, not the resolved one.
+priv fn main_own_root() -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let path = try { running_tool()? } catch { ToolError.Io { .. } | ToolError.NotInstalled { .. } | ToolError.NotAFile { .. } | ToolError.WrongVersion { .. } | ToolError.Cancelled => return .None }
+    let .Some(root) = tool_root(path) else { return .None }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let usual = (try physical_root("$home/.blood")).ok() ?? ""
+    if root == usual { return .None }
+    .Some(root)
+}
+
+/// Under the signal loop, so that Ctrl-C still lets the job remove its work directory.
+priv fn main_self_update() -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let path = try { running_tool()? } catch { e => return main_fail(.Tool { cause: e }) }
+    let repo = std.sys.Env.var_non_empty("HEMO_REPO") ?? HEMO_REPO.clone()
+    try {
+        main_supervise(.SelfUpdate { path, repo, env: host_env().entries })?
+    } catch {
+        e => main_fail(.Io { detail: io_text(e) }),
+    }
+}
+
+priv fn main_self_uninstall() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let path = running_tool()?
+        let root = remove_tool(path)?
+        say("Removed $path.")
+        say("Blood is still installed in $root. The README says how to remove it.")
+        say("Startup files were not changed. A PATH line added by hemo is under \"# hemo: $root/bin\".")
+        0
+    } catch {
+        e => main_fail(.Tool { cause: e }),
+    }
+}
+
+priv fn main_install(options: Options) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let env = host_env()
+    let console = main_console()
+    try {
+        if wants_tui(options.plain, console, env.entries) { return run_session(options, env, console)? }
+        main_install_plain(options, env, console)?
+    } catch {
+        e => main_fail(.Io { detail: io_text(e) }),
+    }
+}
+
+priv fn main_install_plain(options: Options, env: HostEnv, console: Terminal) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let asking = Asking { is_interactive: console.stdin_tty && console.stdout_tty }
+    let plan = try { make_plan(options, env, asking)? } catch { e => return main_fail(e) }
+    // Asked before the watcher opens, so Ctrl-C at the prompt ends the program the ordinary way.
+    if path_question(plan, options, asking) is .Some(prompt) {
+        plan.edit_startup = main_ask(prompt)
+    }
+    main_supervise(.Install { plan })?
+}
+
+priv fn main_console() -> Terminal needs { std.sys.Stdio, std.os.Libc } {
+    let console = Terminal { stdin_tty: std.sys.Stdio.is_tty(0), stdout_tty: std.sys.Stdio.is_tty(1), rows: 0, cols: 80 }
+    if main_window() is .Some(size) {
+        console.rows = size.rows
+        console.cols = size.cols
+    }
+    console
+}
+
+priv fn main_window() -> Option<std.sys.Winsize> needs { std.os.Libc } {
+    try {
+        .Some(std.os.term_winsize(1)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn main_ask(prompt: str) -> bool needs { std.sys.Stdio } {
+    let answer = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_out(prompt)?
+        // A terminal hands over one line per read.
+        let _ = std.sys.Stdio.read_in(mut answer)?
+        main_is_yes(answer.to_str()?)
+    } catch {
+        // An answer that cannot be read is not a yes.
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// End of input reads as "", which is not Enter: Enter arrives with its newline.
+priv fn main_is_yes(answer: str) -> bool {
+    let word = std.text.ascii_lower_str(answer.trim())
+    if word.is_empty() { return answer.ends_with("\n") }
+    word == "y" || word == "yes"
+}
+
+/// What the plain-mode job does.
+priv enum PlainWork {
+    Install { plan: InstallPlan }
+    SelfUpdate { path: str, repo: str, env: Vec<str> }
+}
+
+/// The watcher opens before the first `fork`: pool threads inherit the blocked mask.
+priv fn main_supervise(move work: PlainWork) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    let w = std.sys.Signals.open(signals)?
+    let shown = main_run_plain(move work, w)
+    main_close_watcher(move w)
+    if shown.error is .Some(e) {
+        if !is_cancelled(e) {
+            let _ = main_fail(e)
+        }
+    }
+    shown.code
+}
+
+/// The install is over, so a watcher that will not close must not change the exit status.
+priv fn main_close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try {
+        w.close()?
+    } catch {
+        e => warn("could not close the signal watcher: ${io_text(e)}"),
+    }
+}
+
+priv fn main_signal_code(s: std.sys.Signal) -> u8 {
+    (128 + std.sys.Signal.number(s)).to_u8()
+}
+
+priv fn main_poll_signal(w: std.sys.SignalWatcher, wait_ms: u64) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.wait(w, .Some(wait_ms * 1_000_000))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn main_shown(move result: Option<Error>) -> Shown {
+    let code: u8 = match result {
+        .Some(e) => exit_code(e),
+        .None => 0,
+    }
+    Shown { code, error: result }
+}
+
+/// A signal can arrive just before the failure it causes: curl is killed, and the job reports a
+/// failed download before the next poll. One last look makes the exit code the signal's.
+priv fn main_prefer_signal(move shown: Shown, w: std.sys.SignalWatcher) -> Shown needs { std.sys.Signals } {
+    if shown.code != 1 { return shown }
+    if main_poll_signal(w, 0) is .Some(s) { return Shown { code: main_signal_code(s), error: .None } }
+    shown
+}
+
+/// A `fork` cannot take work moved in from outside, so the job receives it over a channel.
+priv fn main_received_work(handoff: std.sync.Channel<PlainWork>) -> PlainWork fails { Error } {
+    match handoff.try_recv() {
+        .Ok(work) => work,
+        .Err(_) => fail .Io { detail: "the job got no work" },
+    }
+}
+
+priv fn main_hand_over(move work: PlainWork, handoff: std.sync.Channel<PlainWork>) {
+    let sink = handoff.sink()
+    // The channel holds one item and is empty, so the send cannot be refused.
+    let _ = sink.try_send(move work)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn main_plain_job(handoff: std.sync.Channel<PlainWork>) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let work = main_received_work(handoff)?
+        provide { PlainReporter } {
+            match work {
+                .Install { plan } => run_install(plan),
+                .SelfUpdate { path, repo, env } => {
+                    self_update(path, repo, env)?
+                    .None
+                }
+            }
+        }
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn main_run_plain(move work: PlainWork, w: std.sys.SignalWatcher) -> Shown needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let handoff = std.sync.Channel.new<PlainWork>(1)
+    main_hand_over(move work, handoff)
+    let done = std.sync.Channel.new<Option<Error>>(1)
+    let sink = done.sink()
+    let shown = Shown { code: 0, error: .None }
+    scope {
+        let job = fork { let _ = sink.try_send(main_plain_job(handoff)) }
+        loop {
+            if main_poll_signal(w, 100) is .Some(s) {
+                shown.code = main_signal_code(s)
+                break
+            }
+            if done.try_recv() is .Ok(result) {
+                shown = main_shown(move result)
+                break
+            }
+        }
+        std.tasks.Task.cancel(move job)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move handoff)
+    main_prefer_signal(move shown, w)
+}
+
+/// False when the scope was cancelled during the wait.
+priv fn main_pause(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false,
+    }
+}
+
+/// A `SignalWatcher` cannot be captured by a `fork`, so this task opens its own. The one the
+/// session holds keeps the signals blocked.
+priv fn main_forward_signal(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys } {
+    try {
+        let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+        let w = std.sys.Signals.open(signals)?
+        if main_wait_signal(w) is .Some(code) {
+            let sink = inbox.sink()
+            deliver(sink, waker, .Signal { code })
+            std.sync.Sink.release(move sink)
+        }
+        main_close_watcher(move w)
+    } catch {
+        e => warn("could not watch for signals: ${io_text(e)}"),
+    }
+}
+
+priv fn main_wait_signal(w: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals, std.tasks.Tasks } {
+    loop {
+        if main_poll_signal(w, 50) is .Some(s) { return .Some(main_signal_code(s)) }
+        if !main_pause(0) { return .None }
+    }
+}
+
+/// Drives the spinner.
+priv fn main_tick(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    while main_pause(100) {
+        // The next tick supersedes a dropped one.
+        let _ = sink.try_send(.Tick)
+        let _ = waker.wake()
+    }
+    std.sync.Sink.release(move sink)
+}

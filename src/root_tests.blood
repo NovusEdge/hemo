@@ -1,0 +1,103 @@
+namespace installer
+
+priv fn root_refusal(given: str) -> Option<RootError> needs { std.sys.Fs } {
+    try {
+        let _ = resolve_root(.Some(given.clone()), .None)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "trailing slashes and dots are dropped" {
+    assert trim_root_tail("/a/b///") == "/a/b"
+    assert trim_root_tail("/a/./.") == "/a"
+    assert trim_root_tail("///") == "/" && trim_root_tail("/./") == "/" && trim_root_tail("") == "/"
+    assert trim_root_tail(".") == "." && trim_root_tail("./.") == "."
+    assert trim_root_tail("/v1..v2") == "/v1..v2"
+}
+
+test "the root defaults to .blood in the home directory" {
+    provide { std.sys.Host } {
+        assert resolve_root(.None, .Some("/home/nobody-here"))? == "/home/nobody-here/.blood"
+        let refused = try { let _ = resolve_root(.None, .None)?; false } catch { e => e is .HomeUnset }
+        assert refused
+        // install.sh:305-308 tests `-z`, so an empty value counts as unset.
+        assert resolve_root(.Some(""), .Some("/home/nobody-here"))? == "/home/nobody-here/.blood"
+        assert root_refusal("") is .Some(.HomeUnset)
+    }
+}
+
+test "every spelling of the filesystem root is refused" {
+    provide { std.sys.Host } {
+        for bad in ["/", "//", "///", "/.", "/./", "/.///./", "/..", "//..", "/../", "/usr/..", "//usr/..", "/usr/../", "/usr/bin/../..", "//usr/bin/../.."] {
+            assert root_refusal(bad) is .Some(.IsFilesystemRoot)
+        }
+    }
+}
+
+test "a newline is refused and a leading dash is a relative path" {
+    provide { std.sys.Host } {
+        assert root_refusal("/a\nb") is .Some(.HasNewline)
+        assert resolve_root(.Some("-local"), .None)? == "./-local"
+        // Left bare it would be shown, and pasted into a shell, as the home directory.
+        assert resolve_root(.Some("~/b"), .None)? == "./~/b"
+        assert resolve_root(.Some("~"), .None)? == "./~"
+    }
+}
+
+test "a root reached through a symlink is refused, whatever it is spelled like" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/real/sub/a")?
+        std.sys.Fs.make_dir_all("$t/real/sub/b")?
+        std.sys.Fs.symlink("$t/real", "$t/link")?
+        std.sys.Fs.symlink("/", "$t/slash")?
+        std.sys.Fs.symlink("$t/gone", "$t/dangling")?
+        for tail in ["link", "link///", "link/.", "link/././/", "link/sub/..", "link/sub/./..", "link/sub/a/../..", "link/sub/a/../b/../..", "slash/.", "dangling/."] {
+            assert root_refusal("$t/$tail") is .Some(.IsSymlink { .. })
+        }
+        for tail in ["slash/..", "slash/usr/../.."] {
+            assert root_refusal("$t/$tail") is .Some(.IsFilesystemRoot)
+        }
+    }
+}
+
+test "a missing parent is refused only when the path climbs out of it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/here")?
+        assert root_refusal("$t/none/..") is .Some(.ParentMissing { .. })
+        assert root_refusal("$t/none/../foo") is .Some(.ParentMissing { .. })
+        assert root_refusal("$t/here/../new-a/new-b") is .None
+        assert root_refusal("$t/v1..v2/blood") is .None
+    }
+}
+
+test "a symlink popped by a parent step uses its physical target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/one")?
+        std.sys.Fs.make_dir_all("$t/two/child")?
+        std.sys.Fs.symlink("$t/one", "$t/a")?
+        std.sys.Fs.symlink("$t/two/child", "$t/one/b")?
+        assert physical_root(resolve_root(.Some("$t/a/b/.."), .None)?)? == "$t/two"
+    }
+}
+
+test "toolchains and bin must be real directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/r")?
+        std.sys.Fs.symlink("/usr", "$t/r/bin")?
+        assert root_refusal("$t/r") is .Some(.SubdirIsSymlink { path }) && path == "$t/r/bin"
+    }
+}

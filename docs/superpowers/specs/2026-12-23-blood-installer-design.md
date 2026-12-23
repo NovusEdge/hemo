@@ -136,14 +136,14 @@ The first stdout line must equal `blood <ver>` or start with `blood <ver> `. Std
 
 ### PATH edit
 
-The question is asked in plain text before the display starts, when stdin and stdout are both terminals and neither PATH option was given. Enter means yes; end-of-file or any other answer means no. With no terminal and no option, the file is not edited. The answer is applied at the PATH step.
+The question is asked in plain text before the display starts, when stdin and stdout are both terminals and neither PATH option was given. Enter, `y` or `yes` (any letter case) mean yes; end-of-file or any other answer means no. With no terminal and no option, the file is not edited. The answer is applied at the PATH step.
 
 | `$SHELL` | File | Line |
 |---|---|---|
 | bash, Linux | `~/.bashrc` | `export PATH="<root>/bin:$PATH"` |
 | bash, macOS | the first that exists of `~/.bash_profile`, `~/.bash_login`, `~/.profile`; `~/.bash_profile` is created only when none does | same |
 | zsh | `.zshrc` in the directory printed by `zsh -c 'print -r -- ${ZDOTDIR:-$HOME}'` | same |
-| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/blood.fish`, written whole | `fish_add_path -g <root>/bin` |
+| fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/blood.fish` | `fish_add_path -g <root>/bin` |
 | other | none | the line is printed |
 
 Rules:

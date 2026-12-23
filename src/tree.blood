@@ -1,0 +1,171 @@
+namespace installer
+
+/// `<parent>/<prefix><random>` that nothing was at when checked. Nothing is created.
+pub fn unused_path(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { TreeError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..64 {
+        let path = "$parent/$prefix$pid-$nonce-$attempt"
+        if tree_kind(path)? is .None { return path }
+    }
+    fail .Io { detail: "$parent/$prefix: ${std.sys.IoKind.Exists.message()}" }
+}
+
+/// `<parent>/<prefix><random>`, created exclusively with mode 0700.
+pub fn create_private_dir(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { TreeError } {
+    for _ in 0..64 {
+        let path = unused_path(parent, prefix)?
+        // Taken between the check and the create.
+        if !tree_make_dir(path)? { continue }
+        if tree_stat(path)?.kind != std.sys.FileKind.Dir {
+            fail .Io { detail: "$path: ${std.sys.IoKind.NotDir.message()}" }
+        }
+        return path
+    }
+    fail .Io { detail: "$parent/$prefix: ${std.sys.IoKind.Exists.message()}" }
+}
+
+pub fn set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { TreeError } {
+    let fd = tree_open(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    tree_set_fd_mode(fd, path, mode)?
+}
+
+/// A missing path is success. A symlink is removed, never its target.
+pub fn remove_protected_tree(path: str) needs { std.sys.Fs } fails { TreeError } {
+    let .Some(kind) = tree_kind(path)? else { return }
+    if kind != std.sys.FileKind.Dir {
+        tree_remove_file(path)?
+        return
+    }
+    tree_unprotect(path)?
+    tree_remove_all(path)?
+}
+
+/// install.sh:81-87.
+pub fn is_complete_toolchain(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(dir)?.kind != std.sys.FileKind.Dir { return false }
+        if !is_executable_file("$dir/blood") { return false }
+        if std.sys.Fs.stat("$dir/std-store")?.kind != std.sys.FileKind.Dir { return false }
+        let sysroot = std.sys.Fs.stat("$dir/std-store/sysroot.k2")?
+        sysroot.kind == std.sys.FileKind.File && sysroot.len > 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// install.sh:89-94. `$$(cat)` there drops every trailing newline.
+pub fn is_from_repo(dir: str, repo: str) -> bool needs { std.sys.Fs } {
+    let path = "$dir/.source-repo"
+    let .Some(receipt) = tree_read_regular(path) else { return false }
+    let end = receipt.len()
+    while end > 0 && receipt.byte(end - 1) == '\n' { end -= 1 }
+    receipt[0..end] == repo
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File && (st.mode & 0o111) != 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `std-store/` is shipped read-only, and an entry cannot be unlinked from a read-only directory.
+priv fn tree_unprotect(dir: str) needs { std.sys.Fs } fails { TreeError } {
+    set_path_mode(dir, 0o700)?
+    for e in tree_list(dir)? {
+        if e.kind == std.sys.FileKind.Dir {
+            let name = e.name.clone()
+            tree_unprotect("$dir/$name")?
+        }
+    }
+}
+
+priv fn tree_read_regular(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.kind != std.sys.FileKind.File { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tree_error(path: str, kind: std.sys.IoKind) -> TreeError {
+    .Io { detail: io_text(std.sys.io(kind, path)) }
+}
+
+/// False when the name is already taken.
+priv fn tree_make_dir(path: str) -> bool needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists { return false }
+            fail tree_error(path, kind)
+        },
+    }
+}
+
+priv fn tree_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(path, kind),
+    }
+}
+
+/// `None` for a missing path.
+priv fn tree_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { TreeError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .None }
+            fail tree_error(path, kind)
+        },
+    }
+}
+
+priv fn tree_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(path, kind),
+    }
+}
+
+priv fn tree_set_fd_mode(fd: std.os.Fd, path: str, mode: u32) needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(path, kind),
+    }
+}
+
+priv fn tree_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(dir, kind),
+    }
+}
+
+priv fn tree_remove_file(path: str) needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(path, kind),
+    }
+}
+
+priv fn tree_remove_all(path: str) needs { std.sys.Fs } fails { TreeError } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tree_error(path, kind),
+    }
+}

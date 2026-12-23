@@ -1,0 +1,26 @@
+namespace installer
+
+test "escape sequences are removed and line breaks kept" {
+    provide { std.sys.Stdio.Capture } {
+        say("one\u{1b}[31m\ntwo\u{1b}")
+        warn("curl: \u{1b}]0;title\u{07}(22)\nretry")
+        assert std.sys.Stdio.Capture.stdout_text()? == "one\ntwo\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "hemo: warning: curl: (22)\nretry\n"
+    }
+}
+
+test "plain output is lines without escape codes, warnings on stderr" {
+    provide { std.sys.Stdio.Capture } {
+        provide { PlainReporter } {
+            Reporter.emit(.Started { step: .Verify })
+            Reporter.emit(.Progress { received: 1, total: .None })
+            Reporter.emit(.Notice { line: "Installed blood 0.0.9 to /r" })
+            Reporter.emit(.Skipped { step: .Download, reason: "already installed" })
+            Reporter.emit(.Waiting { reason: "waiting for another installer" })
+            Reporter.emit(.Warned { message: "clang was not found" })
+            Reporter.emit(.Failed { step: .Verify, error: .Cancelled })
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "Verify...\nInstalled blood 0.0.9 to /r\nDownload: already installed\nwaiting for another installer\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "hemo: warning: clang was not found\n"
+    }
+}
