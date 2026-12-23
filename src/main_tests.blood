@@ -1,0 +1,30 @@
+namespace installer
+
+test "Enter, y and yes answer the PATH question with yes" {
+    assert main_is_yes("\n")
+    assert main_is_yes("y\n")
+    assert main_is_yes("Y\n")
+    assert main_is_yes("yes\n")
+    assert main_is_yes("YES\n")
+    assert main_is_yes(" y \n")
+}
+
+test "end of input and any other answer are a no" {
+    assert !main_is_yes("")
+    assert !main_is_yes("n\n")
+    assert !main_is_yes("no\n")
+    assert !main_is_yes("yep\n")
+    assert !main_is_yes("x\n")
+}
+
+test "a signal's exit status is 128 plus its number" {
+    assert main_signal_code(.Hup) == 129
+    assert main_signal_code(.Int) == 130
+    assert main_signal_code(.Term) == 143
+}
+
+test "a job result carries its exit status" {
+    assert main_shown(.None).code == 0
+    assert main_shown(.Some(.Io { detail: "disk full" })).code == 1
+    assert main_shown(.Some(.Cancelled)).code == 130
+}

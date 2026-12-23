@@ -1,8 +1,299 @@
 namespace installer
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        std.sys.Stdio.eprintln("blood-install $INSTALLER_VERSION")
-        0
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A reader that goes away (`| head -1`) must not kill an install halfway.
+        // Children get the default back: `SpawnOptions.piped()` resets SIGPIPE for them.
+        std.sys.Process.ignore_sigpipe()
+        let command = try { parse_command_line(std.os.args())? } catch { e => return main_fail(.Input(e)) }
+        match move command {
+            .Help => {
+                say(USAGE)
+                0
+            }
+            .InstallerVersion => {
+                say("blood-install $INSTALLER_VERSION")
+                0
+            }
+            .Install { options } => main_install(options),
+        }
     }
+}
+
+priv struct Shown { code: u8, error: Option<Error> }
+
+priv fn main_fail(e: Error) -> u8 needs { std.sys.Stdio } {
+    let text = message(e)
+    std.sys.Stdio.eprintln("blood-install: $text")
+    exit_code(e)
+}
+
+priv fn main_install(options: Options) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let env = host_env()
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let asking = Asking { is_interactive: stdin_tty && stdout_tty }
+    let plan = try { make_plan(options, env, asking)? } catch { e => return main_fail(e) }
+    // Asked before the watcher opens, so Ctrl-C at the prompt ends the program the ordinary way.
+    if path_question(plan, options, asking) is .Some(prompt) {
+        plan.edit_startup = main_ask(prompt)
+    }
+    let rows: u16 = 0
+    let cols: u16 = 80
+    if main_window() is .Some(size) {
+        rows = size.rows
+        cols = size.cols
+    }
+    let console = Terminal { stdin_tty, stdout_tty, rows }
+    let use_tui = wants_tui(options.plain, console, env.entries)
+    try {
+        main_supervise(move plan, use_tui, cols)?
+    } catch {
+        e => main_fail(.Io { detail: io_text(e) }),
+    }
+}
+
+priv fn main_window() -> Option<std.sys.Winsize> needs { std.os.Libc } {
+    try {
+        .Some(std.os.term_winsize(1)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn main_ask(prompt: str) -> bool needs { std.sys.Stdio } {
+    let answer = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_out(prompt)?
+        // A terminal hands over one line per read.
+        let _ = std.sys.Stdio.read_in(mut answer)?
+        main_is_yes(answer.to_str()?)
+    } catch {
+        // An answer that cannot be read is not a yes.
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// End of input reads as "", which is not Enter: Enter arrives with its newline.
+priv fn main_is_yes(answer: str) -> bool {
+    let word = std.text.ascii_lower_str(answer.trim())
+    if word.is_empty() { return answer.ends_with("\n") }
+    word == "y" || word == "yes"
+}
+
+/// The watcher opens before the first `fork`: pool threads inherit the blocked mask.
+priv fn main_supervise(move plan: InstallPlan, use_tui: bool, cols: u16) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    let w = std.sys.Signals.open(signals)?
+    let shown = if use_tui {
+        main_run_tui(move plan, w, cols)
+    } else {
+        main_run_plain(move plan, w)
+    }
+    main_close_watcher(move w)
+    if shown.error is .Some(e) {
+        if !is_cancelled(e) {
+            let _ = main_fail(e)
+        }
+    }
+    shown.code
+}
+
+/// The install is over, so a watcher that will not close must not change the exit status.
+priv fn main_close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try {
+        w.close()?
+    } catch {
+        e => warn("could not close the signal watcher: ${io_text(e)}"),
+    }
+}
+
+priv fn main_signal_code(s: std.sys.Signal) -> u8 {
+    (128 + std.sys.Signal.number(s)).to_u8()
+}
+
+priv fn main_poll_signal(w: std.sys.SignalWatcher, wait_ms: u64) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.wait(w, .Some(wait_ms * 1_000_000))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn main_shown(move result: Option<Error>) -> Shown {
+    let code: u8 = match result {
+        .Some(e) => exit_code(e),
+        .None => 0,
+    }
+    Shown { code, error: result }
+}
+
+/// A signal can arrive just before the failure it causes: curl is killed, and the job reports a
+/// failed download before the next poll. One last look makes the exit code the signal's.
+priv fn main_prefer_signal(move shown: Shown, w: std.sys.SignalWatcher) -> Shown needs { std.sys.Signals } {
+    if shown.code != 1 { return shown }
+    if main_poll_signal(w, 0) is .Some(s) { return Shown { code: main_signal_code(s), error: .None } }
+    shown
+}
+
+/// A `fork` cannot take a plan moved in from outside, so the job receives it over a channel.
+priv fn main_received_plan(handoff: std.sync.Channel<InstallPlan>) -> InstallPlan fails { Error } {
+    match handoff.try_recv() {
+        .Ok(plan) => plan,
+        .Err(_) => fail .Io { detail: "the install job got no plan" },
+    }
+}
+
+priv fn main_hand_over(move plan: InstallPlan, handoff: std.sync.Channel<InstallPlan>) {
+    let sink = handoff.sink()
+    // The channel holds one plan and is empty, so the send cannot be refused.
+    let _ = sink.try_send(move plan)
+    std.sync.Sink.release(move sink)
+}
+
+priv fn main_plain_job(handoff: std.sync.Channel<InstallPlan>) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let plan = main_received_plan(handoff)?
+        provide { PlainReporter } { run_install(plan) }
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn main_run_plain(move plan: InstallPlan, w: std.sys.SignalWatcher) -> Shown needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let handoff = std.sync.Channel.new<InstallPlan>(1)
+    main_hand_over(move plan, handoff)
+    let done = std.sync.Channel.new<Option<Error>>(1)
+    let sink = done.sink()
+    let shown = Shown { code: 0, error: .None }
+    scope {
+        let job = fork { let _ = sink.try_send(main_plain_job(handoff)) }
+        loop {
+            if main_poll_signal(w, 100) is .Some(s) {
+                shown.code = main_signal_code(s)
+                break
+            }
+            if done.try_recv() is .Ok(result) {
+                shown = main_shown(move result)
+                break
+            }
+        }
+        std.tasks.Task.cancel(move job)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move handoff)
+    main_prefer_signal(move shown, w)
+}
+
+/// False when the scope was cancelled during the wait.
+priv fn main_pause(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false,
+    }
+}
+
+priv fn main_tui_job(handoff: std.sync.Channel<InstallPlan>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Option<Error> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    let result: Option<Error> = try {
+        let plan = main_received_plan(handoff)?
+        provide { TuiReporter(sink, waker) } { run_install(plan) }
+    } catch {
+        e => .Some(e),
+    }
+    std.sync.Sink.release(move sink)
+    result
+}
+
+/// `.Quit` returns without drawing, so the pause lets the last step be painted first.
+priv fn main_tui_finish(code: u8, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    if !main_pause(200) { return }
+    let sink = inbox.sink()
+    deliver(sink, waker, .Finished { code })
+    std.sync.Sink.release(move sink)
+}
+
+/// A `SignalWatcher` cannot be captured by a `fork`, so this task opens its own. The one `main`
+/// holds keeps the signals blocked.
+priv fn main_forward_signal(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys } {
+    try {
+        let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+        let w = std.sys.Signals.open(signals)?
+        if main_wait_signal(w) is .Some(code) {
+            let sink = inbox.sink()
+            deliver(sink, waker, .Signal { code })
+            std.sync.Sink.release(move sink)
+        }
+        main_close_watcher(move w)
+    } catch {
+        e => warn("could not watch for signals: ${io_text(e)}"),
+    }
+}
+
+priv fn main_wait_signal(w: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals, std.tasks.Tasks } {
+    loop {
+        if main_poll_signal(w, 50) is .Some(s) { return .Some(main_signal_code(s)) }
+        if !main_pause(0) { return .None }
+    }
+}
+
+/// Drives the spinner.
+priv fn main_tick(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    let sink = inbox.sink()
+    while main_pause(100) {
+        // The next tick supersedes a dropped one.
+        let _ = sink.try_send(.Tick)
+        let _ = waker.wake()
+    }
+    std.sync.Sink.release(move sink)
+}
+
+priv fn main_run_tui(move plan: InstallPlan, w: std.sys.SignalWatcher, cols: u16) -> Shown needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
+    let handoff = std.sync.Channel.new<InstallPlan>(1)
+    main_hand_over(move plan, handoff)
+    let config = tui.RunConfig { alt_screen: false, inline_rows: FRAME_ROWS, mouse: false, title: "blood-install" }
+    let rt = tui.Runtime.new<Msg>(cols, FRAME_ROWS, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel.new<Msg>(256)
+    let done = std.sync.Channel.new<Option<Error>>(1)
+    let done_sink = done.sink()
+    let screen = Screen.new()
+    // The channel itself is not Shareable; a `Waker` is a copy of the handle the tasks need.
+    let waker = wake.waker()
+    let status: i32 = 0
+    scope {
+        let job = fork {
+            let result = main_tui_job(handoff, inbox, waker)
+            let code: u8 = match result {
+                .Some(e) => exit_code(e),
+                .None => 0,
+            }
+            let _ = done_sink.try_send(move result)
+            main_tui_finish(code, inbox, waker)
+        }
+        let watcher = fork { main_forward_signal(inbox, waker) }
+        let ticker = fork { main_tick(inbox, waker) }
+        status = tui.run(mut rt, mut screen, config, wake, inbox, draw, update, on_event)
+        std.tasks.Task.cancel(move job)
+        std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move ticker)
+    }
+    let shown = Shown { code: screen.code, error: .None }
+    if status != 0 {
+        shown = main_shown(.Some(.Io { detail: "the terminal display could not start; use --plain" }))
+    } else if shown.code == 1 {
+        if done.try_recv() is .Ok(result) { shown.error = result }
+    }
+    std.sync.Sink.release(move done_sink)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move handoff)
+    terminal.WakeChannel.close(move wake)
+    for warning in screen.warnings { warn(warning) }
+    for notice in screen.notices { say(notice) }
+    main_prefer_signal(move shown, w)
 }
