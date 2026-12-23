@@ -40,7 +40,7 @@ The shim already does what this needs, so it does not change. It runs the binary
 
 ## Screens
 
-One inline `tui.run` session covers the summary, the questions, the install and the finished frame. The frame reserves 20 rows, and the tallest screen (the version question) needs all of them. The theme's background and text colours are set to the terminal's own, because the stock dark theme paints a dark block.
+One inline `tui.run` session covers the summary, the questions, the install and the finished frame. The frame reserves 22 rows on a terminal that has them and 20 on a shorter one. 20 rows hold every question and the install; the other two are for the result box on the finished frame. The theme's background and text colours are set to the terminal's own, because the stock dark theme paints a dark block.
 
 ### Banner and header
 
@@ -78,13 +78,30 @@ During Customize, `❯` marks the row being edited, `✓` an answered one and `�
 | Make default, 3 of 4 | yes or no | Left, Right or Space switch; Enter; Esc back; q cancels |
 | Add to PATH, 4 of 4 | yes or no, and the file that would be edited | as above |
 | Install | panel, the nine steps, the download row | none |
-| Finished | the install screen's last frame, then the notices as plain lines | none; the program exits |
+| Finished | the install screen's last frame, with the result box from 22 rows up, then the notices as plain lines | none; the program exits |
 
 - Ctrl-C cancels on every screen. In a text field `q` is a letter.
 - Enter on the last question returns to the summary with the first choice selected. Esc on the first question returns there too. Esc from a question discards an unconfirmed edit and keeps earlier answers.
 - Question 1 is skipped with `--archive`, because the archive fixes the version. Question 4 is skipped when Make default is no, since there is then no `bin/` to add, and when the directory is already on `PATH` or no file can be edited. The "n of 4" numbers do not change.
 - Keys typed during the install, other than Ctrl-C, are ignored, so a double Enter does no harm.
 - Cancelling before Proceed prints `Cancelled. Nothing was changed.` and exits 130. Nothing has been written by then: the screens only read.
+
+### Result box
+
+After a successful install, a green box of the panel's width takes the place of the download row. It is drawn when the terminal has at least 22 rows; below that the last frame stays without a box.
+
+```
+╭──────────────────────────────────────────────────────────────────╮
+│ ✓ Installed blood 0.0.20  in 8.8s                                │
+│ Location  ~/.blood/toolchains/v0.0.20                            │
+│ Next      source ~/.zshrc && blood --version                     │
+╰──────────────────────────────────────────────────────────────────╯
+```
+
+- The first line reads `✓ blood 0.0.20 was already installed` when Publish was skipped.
+- Next names a command that works in the user's current shell: `blood --version` when the directory is already on `PATH`, the line above when hemo has just edited a startup file, and otherwise the full path of the binary followed by `--version`. A path that a shell would split is quoted.
+- The notices are printed below the frame in both cases, because they carry what the box does not: warnings, the PATH line and the 0.0.19 note.
+- A failed or cancelled install shows no box.
 
 ### Summary menu
 
@@ -248,7 +265,7 @@ The test is equality, so no later release shows it. hemo writes no wrapper funct
 | Out of scope: uninstall | still true for Blood; `hemo self uninstall` removes hemo only |
 | Behaviour: a complete toolchain skips Download through Publish | true unless Reinstall was chosen |
 | Behaviour: `--root` defaults to `BLOOD_HOME`, then `$HOME/.blood` | an installed hemo puts its own root between the two |
-| Display: one row per step, plain output when the terminal has fewer rows than the frame | the frame is 20 rows, was 10; under 48 columns is plain too |
+| Display: one row per step, plain output when the terminal has fewer rows than the frame | the screens need 20 rows, was 10, and use 22 when the terminal has them; under 48 columns is plain too |
 | Cancelling: the install is one forked job | the same job also checks roots; two network tasks run beside it |
 | Options | adds `-y`, `--yes` and `self` |
 | Downloads: a full install makes four curl calls | true in plain mode; the summary adds its own lookups |
@@ -261,7 +278,7 @@ The test is equality, so no later release shows it. hemo writes no wrapper funct
 | File | Change |
 |---|---|
 | `screens.blood` (new) | the state of the summary and the questions: keys and answers in, a new state and at most one request out. No effects. `screens_options(s) -> Options` gives the result |
-| `ui_screens.blood` (new) | draws the banner, header, panel, menu and questions from that state |
+| `ui_screens.blood` (new) | draws the banner, header, panel, menu, questions and result box from that state |
 | `session.blood` (new) | runs the TUI session: tasks, channels, signals. Takes over `main_run_tui` from `main.blood` |
 | `installed.blood` (new) | `installed_version(root, repo) -> Option<str>` |
 | `tool.blood` (new) | the running copy: `tool_root(path) -> Option<str>`, `place_tool(root)`, `remove_tool(path)` |
@@ -274,7 +291,7 @@ The test is equality, so no later release shows it. hemo writes no wrapper funct
 | `errors.blood`, `project.blood` | one error enum for `tool` and `self_update`; the constants above |
 | `main.blood` | choose the entry path, dispatch `self` |
 
-`root`, `checks`, `child`, `verify`, `unpack`, `smoke`, `default`, `shellrc`, `locks`, `tree`, `ui_plain` and the shim do not change. The nine steps, their order and their locks do not change.
+`root`, `checks`, `child`, `verify`, `unpack`, `smoke`, `default`, `shellrc`, `locks`, `tree` and the shim do not change. The Resolve step reports the version it settled on as a new event, which the result box and the panel show and `ui_plain` ignores. The nine steps, their order and their locks do not change.
 
 `release.yml` changes in two ways. It writes `SHA256SUMS.txt` over the three archives and uploads it to the draft with them, and it refuses to publish when `HEMO_REPO` differs from `$GITHUB_REPOSITORY`. The second check stops a release that still has the placeholder. The README gains the screens, `-y`, the permanent copy and `self`.
 
@@ -295,6 +312,7 @@ The test is equality, so no later release shows it. hemo writes no wrapper funct
 | update available; already current; reinstall | the menu text, `default` moved; exit 0 with no change; the directory was replaced |
 | latest call fails | the row says so, a typed version installs |
 | `-y`; `NO_COLOR`; 50 columns; 19 rows | no screens; no colour codes; one-line header; plain output |
+| 22 rows; 21 rows | the result box; the last frame without it, and the notices in both |
 | stdin from `/dev/tty` under a pipe | the shim's path reaches the summary |
 
 **No terminal.** `tests/e2e/install.sh`, `cancel.sh`, `tests/network.sh` and the 26 upstream cases use `--plain` and stay as they are. They also guard the engine edits. One new case runs without `--plain` and with stdin from `/dev/null`.
@@ -335,5 +353,4 @@ Each has a recommendation, which the text above already follows.
 | Does `[Y/n]` stay on a terminal without screens? The design says both "removed on terminals" and "`--plain` behaves as today". | Keep it there, since no summary line replaces it | delete `path_question` and three tests |
 | Should an installed hemo default to its own root? The design does not say. | Yes | one rule in `options.blood` |
 | Should a CI job that has a pseudo-terminal skip the screens? It would wait for a key, as it waits at `[Y/n]` today. | No detection; the README tells CI users to pass `-y` | such a job hangs until its timeout; a check of `CI` is one line |
-| Should the prototype's boxed "Installed blood" result return on the finished screen? | No, the notices below the frame say the same | one drawing function, and the minimum height becomes 22 rows |
 | Does 0.0.20 also need the `--release` note? Not checked. | Test it before the release that contains this work | the constant becomes a list |
