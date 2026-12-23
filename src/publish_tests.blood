@@ -1,0 +1,102 @@
+namespace installer
+
+priv fn publish_fill(dir: str, repo: str) needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    tree_toolchain(dir)?
+    if !repo.is_empty() { std.sys.write_text("$dir/.source-repo", "$repo\n")? }
+    set_path_mode("$dir/std-store", 0o555)?
+}
+
+priv fn publish_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+priv fn publish_failure(s: Stage, toolchains: str) -> Option<PublishError> needs { std.sys.Fs, std.tasks.Tasks, Reporter } {
+    try {
+        let _ = publish_stage(s, toolchains)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "sealing replaces receipts that came with the archive" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/s", "evil/repo")?
+        set_path_mode("$t/s", 0o700)?
+        seal_stage(Stage { dir: "$t/s", version: "0.0.9", repo: "o/r", digest: "abc" })?
+        assert std.sys.Fs.read_text("$t/s/.source-repo")? == "o/r\n"
+        assert std.sys.Fs.read_text("$t/s/.archive-sha256")? == "abc\n"
+        assert (std.sys.Fs.stat("$t/s")?.mode & 0o777) == 0o755
+        remove_protected_tree("$t/s")?
+    }
+}
+
+test "a stage is moved into place and only the lock file stays beside it" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/.stage", "o/r")?
+        let done = publish_stage(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc" }, t)?
+        assert done is .Installed && is_complete_toolchain("$t/v0.0.9")
+        assert publish_names(t)? == [".install-0.0.9.lock", "v0.0.9"]
+        remove_protected_tree("$t/v0.0.9")?
+    }
+}
+
+test "a complete install from the same repo is kept" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/.stage", "o/r")?
+        publish_fill("$t/v0.0.9", "o/r")?
+        std.sys.write_text("$t/v0.0.9/mark", "")?
+        assert publish_stage(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc" }, t)? is .AlreadyThere
+        assert std.sys.Fs.exists("$t/v0.0.9/mark")? && std.sys.Fs.exists("$t/.stage")?
+        remove_protected_tree("$t/v0.0.9")?
+        remove_protected_tree("$t/.stage")?
+    }
+}
+
+test "an incomplete target, one from another repo and a symlink are replaced" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for old in ["incomplete", "other", "symlink"] {
+            let dir = std.r#test.TempDir.with_prefix("publish")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let linked = std.r#test.TempDir.with_prefix("linked")?
+            defer std.r#test.TempDir.close_quiet(move linked)
+            let t = dir.path().clone()
+            let outside = linked.path().clone()
+            std.sys.write_text("$outside/mark", "")?
+            publish_fill("$t/.stage", "o/r")?
+            if old == "incomplete" { std.sys.Fs.make_dir_all("$t/v0.0.9/std-store")? }
+            if old == "other" { publish_fill("$t/v0.0.9", "x/y")? }
+            if old == "symlink" { std.sys.Fs.symlink(outside, "$t/v0.0.9")? }
+            assert publish_stage(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc" }, t)? is .Installed
+            assert is_complete_toolchain("$t/v0.0.9") && is_from_repo("$t/v0.0.9", "o/r")
+            assert publish_names(t)? == [".install-0.0.9.lock", "v0.0.9"]
+            assert std.sys.Fs.exists("$outside/mark")?
+            remove_protected_tree("$t/v0.0.9")?
+        }
+    }
+}
+
+test "the old target comes back when the stage cannot be moved in" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("publish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/v0.0.9")?
+        std.sys.write_text("$t/v0.0.9/mark", "")?
+        let failure = publish_failure(Stage { dir: "$t/.stage", version: "0.0.9", repo: "o/r", digest: "abc" }, t)
+        assert failure is .Some(.Io { .. })
+        assert publish_names(t)? == [".install-0.0.9.lock", "v0.0.9"]
+        assert std.sys.Fs.exists("$t/v0.0.9/mark")?
+    }
+}
