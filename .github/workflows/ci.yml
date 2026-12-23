@@ -49,8 +49,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
-      # A dev-profile test binary does not link on 0.0.19 once a test allocates.
-      - run: blood test --release
+      - run: blood test
       - run: tools/release-build.sh
       - run: tests/upstream/run.sh build/pkg/hemo
       - run: tests/e2e/run.sh build/pkg/hemo
