@@ -23,7 +23,9 @@ digest() { # HOST
     printf '%s\n' "${line%% *}"
 }
 
-macos_arm64=$(digest macos-arm64)
+# Empty when the release has no macOS build; the shim then tells macOS users to build from source.
+macos_arm64=""
+[ ! -f "$dist/hemo-macos-arm64.tar.gz" ] || macos_arm64=$(digest macos-arm64)
 linux_x86_64=$(digest linux-x86_64)
 linux_arm64=$(digest linux-arm64)
 

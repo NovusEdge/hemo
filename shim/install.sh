@@ -23,6 +23,7 @@ main() {
     *) die "no prebuilt Blood toolchain for $platform (supported: macOS arm64, Linux x86_64, Linux arm64)" ;;
   esac
   if [ "$host" = macos-arm64 ]; then
+    [ -n "$want" ] || die "release $tag has no prebuilt hemo for macOS arm64; build from source: https://github.com/$repo#build-from-source"
     os_version=$(sw_vers -productVersion)
     [ "${os_version%%.*}" -ge 15 ] || die "macOS $os_version found; the installer needs 15 or newer"
   fi
