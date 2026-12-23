@@ -74,6 +74,7 @@ priv fn install_steps(plan: InstallPlan, mut step: Step) needs { std.sys.Process
     if plan.set_default {
         install_default(plan, version, mut step)?
         install_path(plan, mut step)?
+        install_tool(plan)?
     } else {
         Reporter.emit(.Skipped { step: .SetDefault, reason: "--no-default" })
         Reporter.emit(.Skipped { step: .Path, reason: "--no-default" })
@@ -223,6 +224,14 @@ priv fn install_apply(edit: StartupEdit, bin: str, file: str) needs { std.sys.Fs
     }
 }
 
+/// Blood is installed by now, so only a cancel stops the job here.
+priv fn install_tool(plan: InstallPlan) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try { place_tool(plan.root, plan.env.entries)? } catch {
+        ToolError.Cancelled => fail .Cancelled,
+        e => Reporter.emit(.Warned { message: "could not install hemo itself: ${message(.Tool { cause: e })}" }),
+    }
+}
+
 /// install.sh:527-540, printed whether or not the steps before changed anything.
 priv fn install_closing_notes(plan: InstallPlan) needs { std.sys.Fs, Reporter } {
     let root = plan.root.clone()
@@ -369,13 +378,12 @@ priv fn install_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error 
 
 /// The archive's digest, once the checksums file at `sums` agrees with it.
 priv fn install_verify(fd: std.os.Fd, sums: str, plan: InstallPlan, version: str) -> str needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
-    let digest = install_matching_digest(fd, sums, version, plan.host)?
+    let digest = install_matching_digest(fd, sums, archive_name(version, plan.host), version, plan.host)?
     Reporter.emit(.Done { step: .Verify })
     digest
 }
 
-priv fn install_matching_digest(fd: std.os.Fd, sums: str, version: str, host: Host) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let name = archive_name(version, host)
+pub fn install_matching_digest(fd: std.os.Fd, sums: str, name: str, version: str, host: Host) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     try {
         let text = read_sums(sums)?
         let .Some(expected) = listed_digest(text, name)? else {

@@ -5,7 +5,7 @@ pub fn main() -> u8 {
         // A reader that goes away (`| head -1`) must not kill an install halfway.
         // Children get the default back: `SpawnOptions.piped()` resets SIGPIPE for them.
         std.sys.Process.ignore_sigpipe()
-        let command = try { parse_command_line(std.os.args())? } catch { e => return main_fail(.Input(e)) }
+        let command = try { parse_command_line(std.os.args(), main_own_root())? } catch { e => return main_fail(.Input(e)) }
         match move command {
             .Help => {
                 say(USAGE)
@@ -16,6 +16,8 @@ pub fn main() -> u8 {
                 0
             }
             .Install { options } => main_install(options),
+            .SelfUpdate => main_self_update(),
+            .SelfUninstall => main_self_uninstall(),
         }
     }
 }
@@ -28,6 +30,42 @@ priv fn main_fail(e: Error) -> u8 needs { std.sys.Stdio } {
     let shown = terminal.sanitize(text)
     std.sys.Stdio.eprintln("hemo: $shown")
     exit_code(e)
+}
+
+/// The root an installed hemo belongs to. `.None` when that is `$$HOME/.blood`, the default anyway:
+/// messages then keep the spelling the user knows, not the resolved one.
+priv fn main_own_root() -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let path = try { running_tool()? } catch { ToolError.Io { .. } | ToolError.NotInstalled { .. } | ToolError.NotAFile { .. } | ToolError.WrongVersion { .. } | ToolError.Cancelled => return .None }
+    let .Some(root) = tool_root(path) else { return .None }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let usual = (try physical_root("$home/.blood")).ok() ?? ""
+    if root == usual { return .None }
+    .Some(root)
+}
+
+/// Runs without a signal watcher until `session.blood` lands.
+priv fn main_self_update() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let path = try { running_tool()? } catch { e => return main_fail(.Tool { cause: e }) }
+    let repo = std.sys.Env.var_non_empty("HEMO_REPO") ?? HEMO_REPO.clone()
+    try {
+        provide { PlainReporter } { self_update(path, repo, host_env().entries)? }
+        0
+    } catch {
+        e => main_fail(e),
+    }
+}
+
+priv fn main_self_uninstall() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let path = running_tool()?
+        let root = remove_tool(path)?
+        say("Removed $path.")
+        say("Blood is still installed in $root. The README says how to remove it.")
+        say("Startup files were not changed. A PATH line added by hemo is under \"# hemo: $root/bin\".")
+        0
+    } catch {
+        e => main_fail(.Tool { cause: e }),
+    }
 }
 
 priv fn main_install(options: Options) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks } {
@@ -46,7 +84,7 @@ priv fn main_install(options: Options) -> u8 needs { std.sys.Signals, std.sys.Pr
         rows = size.rows
         cols = size.cols
     }
-    let console = Terminal { stdin_tty, stdout_tty, rows }
+    let console = Terminal { stdin_tty, stdout_tty, rows, cols }
     let use_tui = wants_tui(options.plain, console, env.entries)
     try {
         main_supervise(move plan, use_tui, cols)?

@@ -4,7 +4,7 @@ namespace installer
 pub const FRAME_ROWS: u16 = 10
 
 @derive(Copy)
-pub struct Terminal { stdin_tty: bool, stdout_tty: bool, rows: u16 }
+pub struct Terminal { stdin_tty: bool, stdout_tty: bool, rows: u16, cols: u16 }
 
 priv fn tui_env_value(env: [str], name: str) -> str {
     let prefix = "$name="
@@ -35,7 +35,14 @@ pub enum Msg {
     Report { event: Event }
     Tick
     Signal { code: u8 }
+    /// The install is over; the last frame is drawn from this, before `Finished` ends the display.
+    Settled { code: u8 }
     Finished { code: u8 }
+    /// `.None` when the lookup failed.
+    Latest { version: Option<str> }
+    Versions { found: Option<Vec<str>> }
+    Inspected { number: u64, facts: RootFacts }
+    Refused { number: u64, text: str }
 }
 
 priv enum TuiStep {
@@ -89,6 +96,7 @@ priv fn tui_apply(mut s: Screen, move event: Event) {
             s.total = total
             s.detail = ""
         }
+        .Resolved { .. } => (),
         .Waiting { reason } => { s.detail = reason.clone() }
         .Done { step } => tui_set_step(mut s, step, .Done),
         .Skipped { step, reason } => tui_set_step(mut s, step, .Skipped { reason: reason.clone() }),
@@ -110,6 +118,7 @@ pub fn update(mut s: Screen, move msg: Msg) -> tui.Action {
             s.code = code
             return .Quit
         }
+        .Settled { .. } | .Latest { .. } | .Versions { .. } | .Inspected { .. } | .Refused { .. } => ()
     }
     .Redraw
 }

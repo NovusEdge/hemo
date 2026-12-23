@@ -1,0 +1,5 @@
+namespace installer
+
+pub fn self_update(_path: str, _repo: str, _env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    fail .Io { detail: "hemo self update is not in this build" }
+}

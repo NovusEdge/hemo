@@ -5,6 +5,7 @@ pub enum InputError {
     UnknownOption { option: str }
     UnpairedArchive
     ArchiveNeedsVersion
+    SelfNeedsCommand
 }
 
 pub enum RootError {
@@ -34,6 +35,7 @@ pub enum FetchError {
     CurlMissing
     LatestUnresolved { repo: str, detail: str }
     DownloadFailed { file: str, tag: str, repo: str, detail: str }
+    ListUnavailable { repo: str, detail: str }
     Io { detail: str }
     Cancelled
 }
@@ -104,6 +106,15 @@ pub enum ShellrcError {
     Unwritable { path: str, detail: str }
 }
 
+/// From `tool` and `self_update`: the running copy of hemo.
+pub enum ToolError {
+    NotInstalled { path: str }
+    NotAFile { path: str }
+    WrongVersion { expected: str }
+    Io { detail: str }
+    Cancelled
+}
+
 pub enum Error {
     Input { cause: InputError }
     Root { cause: RootError }
@@ -116,6 +127,7 @@ pub enum Error {
     Publish { cause: PublishError }
     Default { cause: DefaultError }
     Shellrc { cause: ShellrcError }
+    Tool { cause: ToolError }
     Io { detail: str }
     Cancelled
 }
@@ -133,6 +145,7 @@ pub fn message(e: Error) -> str {
         .Publish(cause) => errors_publish_text(cause),
         .Default(cause) => errors_default_text(cause),
         .Shellrc(cause) => errors_shellrc_text(cause),
+        .Tool(cause) => errors_tool_text(cause),
         .Io(detail) => detail.clone(),
         .Cancelled => "cancelled",
     }
@@ -144,6 +157,7 @@ pub fn is_cancelled(e: Error) -> bool {
         .Fetch(.Cancelled) | .Verify(.Cancelled) => true,
         .Unpack(.Cancelled) | .Smoke(.Cancelled) => true,
         .Publish(.Lock(.Cancelled)) | .Default(.Lock(.Cancelled)) => true,
+        .Tool(.Cancelled) => true,
         _ => false,
     }
 }
@@ -164,6 +178,7 @@ priv fn errors_input_text(e: InputError) -> str {
         .UnknownOption(option) => "unknown option: $option (run with --help)",
         .UnpairedArchive => "--archive and --checksums must be passed together",
         .ArchiveNeedsVersion => "--version X.Y.Z is required when using --archive",
+        .SelfNeedsCommand => "self needs update or uninstall",
     }
 }
 
@@ -192,6 +207,7 @@ priv fn errors_fetch_text(e: FetchError) -> str {
         .CurlMissing => "curl was not found on PATH; install curl, or download the release and pass --archive FILE --checksums FILE",
         .LatestUnresolved { repo, detail } => errors_with_detail("could not resolve latest release version for $repo (pass --version X.Y.Z)", detail),
         .DownloadFailed { file, tag, repo, detail } => errors_with_detail("could not download $file from release $tag of $repo", detail),
+        .ListUnavailable { repo, detail } => errors_with_detail("could not list the releases of $repo", detail),
         .Io(detail) => detail.clone(),
         .Cancelled => "cancelled",
     }
@@ -284,5 +300,15 @@ priv fn errors_default_text(e: DefaultError) -> str {
 priv fn errors_shellrc_text(e: ShellrcError) -> str {
     match e {
         .Unwritable { path, detail } => "could not edit $path: $detail",
+    }
+}
+
+priv fn errors_tool_text(e: ToolError) -> str {
+    match e {
+        .NotInstalled(path) => "this hemo runs from $path and is not installed; run hemo to install it",
+        .NotAFile(path) => "$path is no longer an installed hemo; it was left alone",
+        .WrongVersion(expected) => "the downloaded hemo does not run or is not version $expected",
+        .Io(detail) => detail.clone(),
+        .Cancelled => "cancelled",
     }
 }

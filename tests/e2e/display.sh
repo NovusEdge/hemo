@@ -35,8 +35,8 @@ RUN
     tm pipe-pane "cat > $dir/raw"
     : > "$dir/go"
 }
-# -J joins wrapped lines: the paths here are longer than the pane is wide.
-pane() { tm capture-pane -p -J; }
+# -J joins wrapped lines: the paths here are longer than the pane is wide. -S - adds the scrollback.
+pane() { tm capture-pane -p -J -S -; }
 shows() { # TEXT: waits up to 10 seconds
     for _ in $(seq 100); do pane | grep -qF -- "$1" && return; sleep 0.1; done
     pane >&2; fail "the pane never showed: $1"
@@ -50,32 +50,32 @@ finished() { # EXIT_CODE
     no_scratch "$dir/r"
 }
 
-start full "A=1" --no-modify-path; finished 0
+start full "A=1" -y --no-modify-path; finished 0
 shows "✓ Publish"; shows "✓ Set default"; shows "Installed blood 0.0.99 to"
 echo "ok: final frame"
 
-start mono "NO_COLOR=1" --no-modify-path; finished 0
+start mono "NO_COLOR=1" -y --no-modify-path; finished 0
 grep -aqE "$sgr_colour" "$work/pane-full/raw" || fail "the colour check finds nothing in a coloured run"
 [ -s "$dir/raw" ] || fail "no output was recorded"
 ! grep -aqE "$sgr_colour" "$dir/raw" || fail "colour despite NO_COLOR"
 echo "ok: NO_COLOR"
 
 mkdir -p "$work/pane-ctrlc/r/toolchains/.install-0.0.99.lock"
-start ctrlc "A=1" --no-modify-path; shows "waiting for another installer"
+start ctrlc "A=1" -y --no-modify-path; shows "waiting for another installer"
 tm send-keys C-c; finished 130
 [ ! -e "$dir/r/toolchains/v0.0.99" ] || fail "Ctrl-C: continued installing"
 echo "ok: Ctrl-C"
 
-start enter "A=1"; shows "[Y/n]"
+start enter "A=1" --plain; shows "[Y/n]"
 ! pane | grep -qF "Resolve version" || fail "the display started before the question"
 tm send-keys Enter; finished 0
 grep -qF "$dir/r/bin" "$HOME/$rc_file" || fail "Enter did not edit the file"
 echo "ok: PATH question, Enter"
 
-start y "A=1"; shows "[Y/n]"; tm send-keys y Enter; finished 0
+start y "A=1" --plain; shows "[Y/n]"; tm send-keys y Enter; finished 0
 grep -qF "$dir/r/bin" "$HOME/$rc_file" || fail "y did not edit the file"
 echo "ok: PATH question, y"
 
-start no "A=1"; shows "[Y/n]"; tm send-keys n Enter; finished 0
+start no "A=1" --plain; shows "[Y/n]"; tm send-keys n Enter; finished 0
 ! grep -qF "$dir/r/bin" "$HOME/$rc_file" || fail "n still edited the file"
 echo "ok: PATH question, no"

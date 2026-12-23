@@ -1,14 +1,14 @@
 namespace installer
 
-priv fn tui_good() -> Terminal { Terminal { stdin_tty: true, stdout_tty: true, rows: 24 } }
+priv fn tui_good() -> Terminal { Terminal { stdin_tty: true, stdout_tty: true, rows: 24, cols: 80 } }
 
 test "the display needs a capable UTF-8 terminal with room for the frame" {
     let env: Vec<str> = ["TERM=xterm-256color", "LANG=en_US.UTF-8"]
     assert wants_tui(false, tui_good(), env)
     assert !wants_tui(true, tui_good(), env)
-    assert !wants_tui(false, Terminal { stdin_tty: false, stdout_tty: true, rows: 24 }, env)
-    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: false, rows: 24 }, env)
-    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 9 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: false, stdout_tty: true, rows: 24, cols: 80 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: false, rows: 24, cols: 80 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 9, cols: 80 }, env)
     assert !wants_tui(false, tui_good(), ["TERM=dumb", "LANG=en_US.UTF-8"])
     assert !wants_tui(false, tui_good(), ["LANG=en_US.UTF-8"])
     assert !wants_tui(false, tui_good(), ["TERM=xterm", "LANG=C"])

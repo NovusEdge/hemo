@@ -1,0 +1,32 @@
+namespace installer
+
+const TOOL_TAIL: str = "/bin/hemo"
+
+/// `<X>` when `path` is an installed copy: the regular file `<X>/bin/hemo` beside a real
+/// directory `<X>/toolchains`.
+pub fn tool_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.ends_with(TOOL_TAIL) { return .None }
+    let root = path[0..path.len() - TOOL_TAIL.len()].clone()
+    if root.is_empty() || !tool_is(path, .File) || !tool_is("$root/toolchains", .Dir) { return .None }
+    .Some(root)
+}
+
+/// The running binary. macOS reports the path it was started by, which can be a symlink.
+pub fn running_tool() -> str needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    } catch {
+        e => fail .Io { detail: "cannot find the running hemo: ${io_text(e)}" },
+    }
+}
+
+/// Does nothing yet.
+pub fn place_tool(_root: str, _env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { ToolError } {}
+
+pub fn remove_tool(_path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    fail .Io { detail: "hemo self uninstall is not in this build" }
+}
+
+priv fn tool_is(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == kind } catch { std.sys.IoError { .. } => false }
+}

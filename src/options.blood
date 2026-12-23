@@ -3,12 +3,15 @@ namespace installer
 /// install.sh:30-38, plus the options only this installer has.
 pub const USAGE: str = """
     usage: hemo [options]
+           hemo self update       Replace this hemo with the newest release
+           hemo self uninstall    Remove this hemo; Blood and startup files stay
       --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or latest)
       --repo OWNER/REPO  GitHub release repository (default: BLOOD_TOOLCHAIN_REPO, BLOOD_RELEASE_REPO, or anomalyco/blood)
-      --root DIR         Toolchain root directory (default: BLOOD_HOME or $$HOME/.blood; note: `blood` auto-dispatch reads $$HOME/.blood)
+      --root DIR         Toolchain root directory (default: BLOOD_HOME, the root this hemo is installed in, or $$HOME/.blood; note: `blood` auto-dispatch reads $$HOME/.blood)
       --archive FILE     Install from a local .tar.gz archive instead of downloading
       --checksums FILE   Local SHA256SUMS.txt to verify --archive against
       --no-default       Install into toolchains/v<ver> without updating default/bin symlinks
+      -y, --yes          Install with the given or default options, without screens
       --plain            plain line output even on a terminal
       --modify-path      edit the shell startup file without asking
       --no-modify-path   never edit the shell startup file
@@ -18,12 +21,17 @@ pub const USAGE: str = """
     """
 
 /// install.sh:279-303. Errors come in argument order, and `-h` wins over anything after it.
-pub fn parse_command_line(args: [str]) -> Command needs { std.sys.Env } fails { InputError } {
+/// `own_root` is the root the running hemo is installed in, when it is.
+pub fn parse_command_line(args: [str], own_root: Option<str>) -> Command needs { std.sys.Env } fails { InputError } {
+    if !args.is_empty() && args[0] == "self" { return options_self(args)? }
+    let default_root = std.sys.Env.var_non_empty("BLOOD_HOME")
+    if default_root is .None { default_root = own_root.clone() }
     let options = Options {
         version: std.sys.Env.var_non_empty("BLOOD_VERSION") ?? "latest",
         repo: std.sys.Env.var_non_empty("BLOOD_TOOLCHAIN_REPO")
             ?? (std.sys.Env.var_non_empty("BLOOD_RELEASE_REPO") ?? DEFAULT_REPO.clone()),
-        root: std.sys.Env.var_non_empty("BLOOD_HOME"),
+        root: default_root.clone(),
+        default_root,
         local: .None,
         set_default: true,
         plain: false,
@@ -56,14 +64,30 @@ pub fn parse_command_line(args: [str]) -> Command needs { std.sys.Env } fails { 
         else if arg == "--modify-path" { options.path_choice = .Edit }
         else if arg == "--no-modify-path" { options.path_choice = .Leave }
         else if arg == "--skip-checks" { options.skip_checks = true }
+        else if arg == "-y" || arg == "--yes" { options.assume_yes = true }
         else { fail .UnknownOption { option: arg } }
         i += 1
     }
+    if options.assume_yes && options.path_choice == .Ask { options.path_choice = .Edit }
     if archive.is_empty() && checksums.is_empty() { return .Install { options } }
     if archive.is_empty() || checksums.is_empty() { fail .UnpairedArchive }
     if options.version == "latest" { fail .ArchiveNeedsVersion }
     options.local = .Some(LocalArchive { archive, checksums })
     .Install { options }
+}
+
+/// `self` commands take no options besides help.
+priv fn options_self(args: [str]) -> Command fails { InputError } {
+    if args.len() < 2 { fail .SelfNeedsCommand }
+    let name = args[1].clone()
+    if name == "-h" || name == "--help" { return .Help }
+    if name != "update" && name != "uninstall" { fail .SelfNeedsCommand }
+    if args.len() > 2 {
+        if args[2] == "-h" || args[2] == "--help" { return .Help }
+        fail .UnknownOption { option: args[2].clone() }
+    }
+    if name == "update" { return .SelfUpdate }
+    .SelfUninstall
 }
 
 priv fn options_utf8(raw: std.bytes.Bytes) -> Option<str> {

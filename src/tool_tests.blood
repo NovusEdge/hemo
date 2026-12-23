@@ -1,0 +1,34 @@
+namespace installer
+
+test "an installed copy names its root, and any other path names none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/x/bin")?
+        std.sys.write_text("$t/x/bin/hemo", "x")?
+        assert tool_root("$t/x/bin/hemo") is .None
+        std.sys.Fs.make_dir_all("$t/x/toolchains")?
+        assert tool_root("$t/x/bin/hemo") is .Some(root) && root == "$t/x"
+        std.sys.write_text("$t/x/bin/other", "x")?
+        assert tool_root("$t/x/bin/other") is .None
+        assert tool_root("$t/x/bin/hemo (deleted)") is .None
+        std.sys.Fs.make_dir_all("$t/y/toolchains")?
+        std.sys.Fs.make_dir_all("$t/y/bin")?
+        std.sys.Fs.symlink("$t/x/bin/hemo", "$t/y/bin/hemo")?
+        assert tool_root("$t/y/bin/hemo") is .None
+    }
+}
+
+test "a toolchains link does not make a root" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/x/bin")?
+        std.sys.Fs.make_dir_all("$t/real")?
+        std.sys.write_text("$t/x/bin/hemo", "x")?
+        std.sys.Fs.symlink("$t/real", "$t/x/toolchains")?
+        assert tool_root("$t/x/bin/hemo") is .None
+    }
+}

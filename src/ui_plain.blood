@@ -33,6 +33,7 @@ pub layer PlainReporter: Reporter needs { std.sys.Stdio } {
                 let label = Step.label(step)
                 say("$label: $reason")
             }
+            .Resolved { .. } => (),
             .Waiting { reason } => say(reason),
             .Notice { line } => say(line),
             .Warned { message } => warn(message),

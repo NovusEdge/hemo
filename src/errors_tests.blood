@@ -29,3 +29,16 @@ test "a cancel is recognised at any depth" {
     assert !is_cancelled(.Publish(.Lock(.TimedOut { path: "x" })))
     assert exit_code(.Cancelled) == 130 && exit_code(.Io { detail: "x" }) == 1
 }
+
+test "the self commands, the version list and hemo's own copy have their wording" {
+    assert message(.Input(.SelfNeedsCommand)) == "self needs update or uninstall"
+    assert message(.Fetch(.ListUnavailable { repo: "o/r", detail: "" })) == "could not list the releases of o/r"
+    assert message(.Fetch(.ListUnavailable { repo: "o/r", detail: "curl: (22) 403" })) == "could not list the releases of o/r: curl: (22) 403"
+    assert message(.Tool { cause: .NotInstalled { path: "/x" } }) == "this hemo runs from /x and is not installed; run hemo to install it"
+    assert message(.Tool { cause: .NotAFile { path: "/x" } }) == "/x is no longer an installed hemo; it was left alone"
+    assert message(.Tool { cause: .WrongVersion { expected: "0.2.0" } }) == "the downloaded hemo does not run or is not version 0.2.0"
+    assert message(.Tool { cause: .Io { detail: "disk full" } }) == "disk full"
+    assert message(.Tool { cause: .Cancelled }) == "cancelled"
+    assert exit_code(.Tool { cause: .Cancelled }) == 130
+    assert exit_code(.Tool { cause: .NotInstalled { path: "/x" } }) == 1
+}
