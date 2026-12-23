@@ -108,7 +108,10 @@ It works only on the copy in a root's `bin`, not on one you built or unpacked el
 
 ## Requirements
 
-Supported: Linux x86_64, Linux arm64 and macOS arm64. macOS and arm64 have not been run yet.
+Supported: Linux x86_64, Linux arm64 and macOS arm64. macOS on Intel is not built or tested.
+
+On each supported platform, CI builds `hemo` and runs its unit tests, most of the test cases for Blood's install script and the end to end tests.
+No one has run `hemo` by hand on macOS or on an arm64 machine.
 
 `curl` is required.
 
@@ -162,11 +165,14 @@ For fish, the block is in `conf.d/blood.fish` under your fish config directory, 
 
 ## Build from source
 
-With Blood 0.0.19 and clang:
+With Blood 0.0.19 and clang, in a clone of this repository:
 
 ```sh
+blood pkg fetch
 blood build installer.main -o build/hemo
 ```
+
+The first command gets the packages `hemo` depends on. A new clone does not have them, and the build stops without them.
 
 ## Licence
 
