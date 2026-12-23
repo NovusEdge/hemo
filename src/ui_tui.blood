@@ -3,8 +3,18 @@ namespace installer
 /// Nine step rows and one detail row.
 pub const FRAME_ROWS: u16 = 10
 
+/// The tallest question needs this many rows, and the version label this many columns.
+pub const SCREEN_ROWS: u16 = 20
+pub const SCREEN_COLS: u16 = 48
+
+/// Header, panel, nine steps and the result box.
+pub const BOXED_ROWS: u16 = 22
+
 @derive(Copy)
 pub struct Terminal { stdin_tty: bool, stdout_tty: bool, rows: u16, cols: u16 }
+
+/// A terminal too short for the result box keeps the smaller frame.
+pub fn frame_rows(console: Terminal) -> u16 { if console.rows >= BOXED_ROWS { BOXED_ROWS } else { SCREEN_ROWS } }
 
 priv fn tui_env_value(env: [str], name: str) -> str {
     let prefix = "$name="
@@ -24,7 +34,7 @@ priv fn tui_locale(env: [str]) -> str {
 
 /// `env` is `HostEnv.entries`.
 pub fn wants_tui(plain: bool, console: Terminal, env: [str]) -> bool {
-    if plain || !console.stdin_tty || !console.stdout_tty || console.rows < FRAME_ROWS { return false }
+    if plain || !console.stdin_tty || !console.stdout_tty || console.rows < SCREEN_ROWS || console.cols < SCREEN_COLS { return false }
     let term = tui_env_value(env, "TERM")
     if term.is_empty() || term == "dumb" { return false }
     let locale = std.text.ascii_lower_str(tui_locale(env))
@@ -44,6 +54,9 @@ pub enum Msg {
     Inspected { number: u64, facts: RootFacts }
     Refused { number: u64, text: str }
 }
+
+/// What the finished frame says about a successful install.
+pub struct InstallResult { version: str, took_ms: u64, was_present: bool, added_path: bool }
 
 priv enum TuiStep {
     Waiting
@@ -66,12 +79,15 @@ pub struct Screen {
     priv frame: u64
     /// Why the job is waiting on another installer; empty when it is not.
     priv detail: str
+    priv version: str
+    priv started_ns: u64
+    priv result: Option<InstallResult>
 }
 
 pub fn Screen.new() -> Screen {
     let steps: Vec<TuiStep> = []
     for _ in STEPS { steps.push(.Waiting) }
-    Screen { code: 130, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "" }
+    Screen { code: 130, notices: [], warnings: [], steps, received: 0, total: .None, frame: 0, detail: "", version: "", started_ns: 0, result: .None }
 }
 
 priv fn tui_set_step(mut s: Screen, step: Step, move state: TuiStep) {
@@ -84,9 +100,30 @@ priv fn tui_set_step(mut s: Screen, step: Step, move state: TuiStep) {
     }
 }
 
+priv fn tui_step(s: Screen, step: Step) -> TuiStep {
+    for i in 0..STEPS.len() {
+        if STEPS[i] == step { return s.steps[i].clone() }
+    }
+    .Waiting
+}
+
+priv fn tui_result(s: Screen) -> InstallResult {
+    InstallResult {
+        version: s.version.clone(),
+        took_ms: (std.perf.now_ns() - s.started_ns) / 1_000_000,
+        was_present: tui_step(s, .Publish) is .Skipped { .. },
+        // A startup file that could not be edited warns and still finishes the step.
+        added_path: tui_step(s, .Path) is .Done && s.warnings.is_empty(),
+    }
+}
+
+/// Set once the install has settled with success.
+pub fn Screen.result(s: Screen) -> Option<InstallResult> { s.result.clone() }
+
 priv fn tui_apply(mut s: Screen, move event: Event) {
     match event {
         .Started { step } => {
+            if step == .Resolve { s.started_ns = std.perf.now_ns() }
             tui_set_step(mut s, step, .Active)
             s.received = 0
             s.total = .None
@@ -96,7 +133,7 @@ priv fn tui_apply(mut s: Screen, move event: Event) {
             s.total = total
             s.detail = ""
         }
-        .Resolved { .. } => (),
+        .Resolved { version } => { s.version = version.clone() }
         .Waiting { reason } => { s.detail = reason.clone() }
         .Done { step } => tui_set_step(mut s, step, .Done),
         .Skipped { step, reason } => tui_set_step(mut s, step, .Skipped { reason: reason.clone() }),
@@ -118,7 +155,8 @@ pub fn update(mut s: Screen, move msg: Msg) -> tui.Action {
             s.code = code
             return .Quit
         }
-        .Settled { .. } | .Latest { .. } | .Versions { .. } | .Inspected { .. } | .Refused { .. } => ()
+        .Settled { code } => if code == 0 { s.result = .Some(tui_result(s)) }
+        .Latest { .. } | .Versions { .. } | .Inspected { .. } | .Refused { .. } => ()
     }
     .Redraw
 }
@@ -176,11 +214,18 @@ priv fn tui_detail_row(s: Screen, mut v: tui.View<Msg>) {
     }
 }
 
+pub fn draw_steps(s: Screen, mut v: tui.View<Msg>) {
+    for i in 0..STEPS.len() { tui_step_row(s, i, mut v) }
+}
+
+/// The row under the steps: a lock wait, or how far the download is.
+pub fn draw_detail(s: Screen, mut v: tui.View<Msg>) { tui_detail_row(s, mut v) }
+
 /// `tui.run` may call this several times for one frame, so it leaves `s` unchanged.
 pub fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     v.col(tui.Box { width: .Fill }) { v =>
-        for i in 0..STEPS.len() { tui_step_row(s, i, mut v) }
-        tui_detail_row(s, mut v)
+        draw_steps(s, mut v)
+        draw_detail(s, mut v)
     }
 }
 

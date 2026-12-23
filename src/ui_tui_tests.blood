@@ -8,7 +8,9 @@ test "the display needs a capable UTF-8 terminal with room for the frame" {
     assert !wants_tui(true, tui_good(), env)
     assert !wants_tui(false, Terminal { stdin_tty: false, stdout_tty: true, rows: 24, cols: 80 }, env)
     assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: false, rows: 24, cols: 80 }, env)
-    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 9, cols: 80 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 19, cols: 80 }, env)
+    assert !wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 24, cols: 47 }, env)
+    assert wants_tui(false, Terminal { stdin_tty: true, stdout_tty: true, rows: 20, cols: 48 }, env)
     assert !wants_tui(false, tui_good(), ["TERM=dumb", "LANG=en_US.UTF-8"])
     assert !wants_tui(false, tui_good(), ["LANG=en_US.UTF-8"])
     assert !wants_tui(false, tui_good(), ["TERM=xterm", "LANG=C"])
@@ -19,8 +21,11 @@ test "the display needs a capable UTF-8 terminal with room for the frame" {
 priv fn tui_frame(move events: Vec<Event>) -> str {
     let s = Screen.new()
     for e in move events { let _ = update(mut s, .Report { event: e }) }
-    let app = tui.TestApp.new<Msg>(80, FRAME_ROWS)
-    app.draw({ mut v => draw(mut s, mut v) })
+    let app = tui.TestApp.new<Msg>(80, 10)
+    app.draw({ mut v => v.col(tui.Box { width: .Fill }) { v =>
+        draw_steps(s, mut v)
+        draw_detail(s, mut v)
+    } })
     app.text()
 }
 
@@ -61,4 +66,34 @@ test "notices are kept for after the display closes" {
     let _ = update(mut s, .Report { event: .Notice { line: "Installed" } })
     let _ = update(mut s, .Report { event: .Warned { message: "careful" } })
     assert s.notices == ["Installed"] && s.warnings == ["careful"]
+}
+
+test "the frame grows by the result box where there is room" {
+    assert frame_rows(Terminal { stdin_tty: true, stdout_tty: true, rows: 21, cols: 80 }) == 20
+    assert frame_rows(Terminal { stdin_tty: true, stdout_tty: true, rows: 22, cols: 80 }) == 22
+    assert frame_rows(Terminal { stdin_tty: true, stdout_tty: true, rows: 60, cols: 80 }) == 22
+}
+
+priv fn tui_settled(move events: Vec<Event>, code: u8) -> Option<InstallResult> {
+    let s = Screen.new()
+    for e in move events { let _ = update(mut s, .Report { event: e }) }
+    assert update(mut s, .Settled { code }) is .Redraw
+    s.result()
+}
+
+test "a settled install knows its version and what it changed" {
+    let fresh = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Done { step: .Publish }, .Done { step: .Path }], 0)
+    assert fresh is .Some(r) && r.version == "0.0.20" && !r.was_present && r.added_path
+    let repeat = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Skipped { step: .Publish, reason: "already installed" }, .Skipped { step: .Path, reason: "already on PATH" }], 0)
+    assert repeat is .Some(r) && r.was_present && !r.added_path
+}
+
+test "a startup file that could not be edited does not count as added" {
+    let r = tui_settled([.Started { step: .Resolve }, .Resolved { version: "0.0.20" }, .Warned { message: "could not edit" }, .Done { step: .Path }], 0)
+    assert r is .Some(done) && !done.added_path
+}
+
+test "a failed or cancelled install has no result" {
+    assert tui_settled([.Started { step: .Resolve }], 1) is .None
+    assert tui_settled([.Started { step: .Resolve }], 130) is .None
 }
