@@ -20,11 +20,108 @@ pub fn running_tool() -> str needs { std.sys.Process, std.sys.Fs } fails { ToolE
     }
 }
 
-/// Does nothing yet.
-pub fn place_tool(_root: str, _env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { ToolError } {}
+/// Leaves a copy of the running binary at `<root>/bin/hemo`, unless something newer or foreign is
+/// there. `<root>/bin` exists.
+pub fn place_tool(root: str, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { ToolError } {
+    let own = running_tool()?
+    let target = "$root$TOOL_TAIL"
+    if tool_stat(target)? is .Some(found) {
+        if !(found.kind is .File) {
+            Reporter.emit(.Warned { message: "$target is not a regular file; hemo was not installed there" })
+            return
+        }
+        if tool_is_same_file(own, found) { return }
+        let .Some(version) = tool_version(target, env)? else {
+            Reporter.emit(.Warned { message: "$target is not a hemo that runs; it was left alone" })
+            return
+        }
+        if version == INSTALLER_VERSION { return }
+        if is_newer(version, INSTALLER_VERSION) {
+            Reporter.emit(.Notice { line: "Kept hemo $version at $target; this one is $INSTALLER_VERSION" })
+            return
+        }
+    }
+    tool_copy(own, "$root/bin", target)?
+    Reporter.emit(.Notice { line: "Installed hemo $INSTALLER_VERSION to $target" })
+}
 
-pub fn remove_tool(_path: str) -> str needs { std.sys.Fs } fails { ToolError } {
-    fail .Io { detail: "hemo self uninstall is not in this build" }
+/// What `path` answers to `--installer-version`; `.None` when that is not a hemo's answer.
+pub fn tool_version(path: str, env: [str]) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { ToolError } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--installer-version")
+    cmd.env = .Some([e.clone() for e in env])
+    let answer = try { run_child(cmd, ChildRun { limit_ms: .Some(5_000) })? } catch {
+        ChildError.Cancelled => fail .Cancelled,
+        ChildError.NotFound { .. } | ChildError.TimedOut { .. } | ChildError.Io { .. } => return .None,
+    }
+    let line = answer.stdout.trim()
+    if exit_number(answer.status) != 0 || !line.starts_with("hemo ") { return .None }
+    let version = line[5..].clone()
+    if !is_semver(version) { return .None }
+    .Some(version)
+}
+
+/// Removes an installed copy and answers the root it was in.
+pub fn remove_tool(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let .Some(root) = tool_root(path) else { fail .NotInstalled { path: path.clone() } }
+    try { std.sys.Fs.remove(path)? } catch {
+        e => fail .Io { detail: io_text(e) },
+    }
+    root
+}
+
+priv fn tool_copy(own: str, bin: str, target: str) needs { std.sys.Fs } fails { ToolError } {
+    let fresh = tool_unused(bin)?
+    let placed = try tool_copy_through(own, fresh, target)
+    if placed is .Err(e) {
+        tool_discard(fresh)?
+        fail e
+    }
+}
+
+/// The copy refuses an existing `fresh`, so nothing planted at that name is written through.
+priv fn tool_copy_through(own: str, fresh: str, target: str) needs { std.sys.Fs } fails { ToolError } {
+    try { let _ = std.sys.Fs.copy_file_with(own, fresh, std.sys.CopyOptions { overwrite: .FailIfExists })? } catch {
+        e => fail .Io { detail: io_text(e) },
+    }
+    tool_make_runnable(fresh)?
+    try { std.sys.Fs.rename(fresh, target)? } catch {
+        e => fail .Io { detail: io_text(e) },
+    }
+}
+
+pub fn tool_make_runnable(path: str) needs { std.sys.Fs } fails { ToolError } {
+    try { set_path_mode(path, 0o755)? } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn tool_discard(path: str) needs { std.sys.Fs } fails { ToolError } {
+    try { remove_protected_tree(path)? } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn tool_unused(bin: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try { unused_path(bin, ".hemo-new.")? } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn tool_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ToolError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail .Io { detail: io_text(e) }
+        }
+    }
+}
+
+priv fn tool_is_same_file(own: str, other: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    try {
+        let id = std.sys.Fs.stat(own)?.file_id()
+        id is .Some(_) && id == other.file_id()
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn tool_is(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
