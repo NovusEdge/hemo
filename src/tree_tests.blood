@@ -1,0 +1,80 @@
+namespace installer
+
+priv fn tree_toolchain(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, TreeError } {
+    std.sys.Fs.make_dir_all("$dir/std-store")?
+    std.sys.write_text("$dir/blood", "#!/bin/sh\n")?
+    set_path_mode("$dir/blood", 0o755)?
+    std.sys.write_text("$dir/std-store/sysroot.k2", "k2\n")?
+}
+
+test "a private directory is new each time and closed to others" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let a = create_private_dir(t, ".stage-1.")?
+        let b = create_private_dir(t, ".stage-1.")?
+        assert a != b && a.starts_with("$t/.stage-1.")
+        let st = std.sys.Fs.stat(a)?
+        assert st.kind is .Dir && (st.mode & 0o777) == 0o700
+    }
+}
+
+test "an unused path is under the parent and nothing is created at it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let path = unused_path(t, ".old-1.")?
+        assert path.starts_with("$t/.old-1.") && !std.sys.Fs.exists(path)?
+    }
+}
+
+test "a tree with read-only directories is removed and a symlink in it is not followed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.make_dir_all("$t/keep")?
+        std.sys.write_text("$t/keep/file", "x")?
+        set_path_mode("$t/keep", 0o555)?
+        std.sys.Fs.make_dir_all("$t/gone/std-store/deep")?
+        std.sys.write_text("$t/gone/std-store/deep/f", "x")?
+        std.sys.Fs.symlink("$t/keep", "$t/gone/link")?
+        set_path_mode("$t/gone/std-store/deep", 0o555)?
+        set_path_mode("$t/gone/std-store", 0o555)?
+        remove_protected_tree("$t/gone")?
+        remove_protected_tree("$t/gone")?
+        assert !std.sys.Fs.exists("$t/gone")? && std.sys.Fs.exists("$t/keep/file")?
+        assert (std.sys.Fs.stat("$t/keep")?.mode & 0o777) == 0o555
+        set_path_mode("$t/keep", 0o755)?
+    }
+}
+
+test "a toolchain is complete only with an executable blood and a non-empty sysroot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        tree_toolchain("$t/v")?
+        assert is_complete_toolchain("$t/v")
+        std.sys.Fs.symlink("$t/v", "$t/link")?
+        assert !is_complete_toolchain("$t/link") && !is_complete_toolchain("$t/none")
+        set_path_mode("$t/v/blood", 0o644)?
+        assert !is_complete_toolchain("$t/v")
+        set_path_mode("$t/v/blood", 0o755)?
+        std.sys.write_text("$t/v/std-store/sysroot.k2", "")?
+        assert !is_complete_toolchain("$t/v")
+    }
+}
+
+test "the source repo receipt is compared without its newline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tree")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        assert !is_from_repo(t, "o/r")
+        std.sys.write_text("$t/.source-repo", "o/r\n")?
+        assert is_from_repo(t, "o/r") && !is_from_repo(t, "o/other")
+    }
+}

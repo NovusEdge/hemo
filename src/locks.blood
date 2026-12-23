@@ -1,0 +1,108 @@
+namespace installer
+
+@derive(Copy)
+pub struct LockRule {
+    /// install.sh locks by making a directory at the path, so one there is a holder, not junk.
+    directory_means_held: bool
+    wait_ms: u64 = 300_000
+}
+
+priv enum LockTry { Held { fd: std.os.Fd }, Busy, Replaced }
+
+/// The lock is held until the returned descriptor closes. Polls instead of using a blocking
+/// `flock`, which a cancel cannot interrupt.
+pub fn acquire_lock(path: str, rule: LockRule) -> std.os.Fd needs { std.sys.Fs, std.tasks.Tasks, Reporter } fails { LockError } {
+    let deadline = std.perf.now_ns() + rule.wait_ms * 1_000_000
+    let announced = false
+    loop {
+        let pause_ms: i64 = match move locks_try(path, rule)? {
+            .Held { fd } => return fd,
+            .Replaced => 0,
+            .Busy => 200,
+        }
+        if std.perf.now_ns() >= deadline { fail .TimedOut { path: path.clone() } }
+        if !announced && pause_ms > 0 {
+            Reporter.emit(.Waiting { reason: "waiting for another installer" })
+            announced = true
+        }
+        locks_pause(pause_ms)?
+    }
+}
+
+/// At 0 ms this is only a cancel checkpoint.
+priv fn locks_pause(ms: i64) needs { std.tasks.Tasks } fails { LockError } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+    } catch {
+        std.tasks.Cancelled => fail .Cancelled,
+    }
+}
+
+priv fn locks_try(path: str, rule: LockRule) -> LockTry needs { std.sys.Fs } fails { LockError } {
+    let .Some(fd) = locks_open(path, rule)? else { return .Busy }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let opened = locks_stat_fd(fd, path)?
+    if opened.kind != std.sys.FileKind.File { fail .NotAFile { path: path.clone() } }
+    if !locks_flock(fd, path)? {
+        std.sys.Fs.close_quiet(move fd)
+        return .Busy
+    }
+    // The holder before us may have removed or replaced the file between our open and lock.
+    if !locks_still_names(path, opened)? {
+        std.sys.Fs.close_quiet(move fd)
+        return .Replaced
+    }
+    .Held { fd }
+}
+
+/// `None` when install.sh's lock directory is there.
+priv fn locks_open(path: str, rule: LockRule) -> Option<std.os.Fd> needs { std.sys.Fs } fails { LockError } {
+    try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.IsDir && rule.directory_means_held { return .None }
+            // ELOOP is how O_NOFOLLOW refuses a symlink.
+            if kind == std.sys.IoKind.IsDir || kind == (std.sys.IoKind.Other { code: std.os.ELOOP }) {
+                fail .NotAFile { path: path.clone() }
+            }
+            fail locks_error(path, kind)
+        },
+    }
+}
+
+priv fn locks_error(path: str, kind: std.sys.IoKind) -> LockError {
+    .Io { detail: io_text(std.sys.io(kind, path)) }
+}
+
+priv fn locks_stat_fd(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { LockError } {
+    try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail locks_error(path, kind),
+    }
+}
+
+/// False when another holder has the lock.
+priv fn locks_flock(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { LockError } {
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.WouldBlock { return false }
+            fail locks_error(path, kind)
+        },
+    }
+}
+
+priv fn locks_still_names(path: str, opened: std.sys.Stat) -> bool needs { std.sys.Fs } fails { LockError } {
+    try {
+        std.sys.Fs.stat(path)?.file_id() == opened.file_id()
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return false }
+            fail locks_error(path, kind)
+        },
+    }
+}

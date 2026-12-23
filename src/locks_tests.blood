@@ -1,0 +1,78 @@
+namespace installer
+
+priv fn locks_refusal(path: str, rule: LockRule) -> Option<LockError> needs { std.sys.Fs, std.tasks.Tasks, Reporter } {
+    try {
+        let fd = acquire_lock(path, rule)?
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "a leftover lock file does not block and a held one does" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("lock")?
+        std.sys.write_text(path, "")?
+        {
+            let held = acquire_lock(path, LockRule { directory_means_held: true, wait_ms: 1000 })?
+            defer std.sys.Fs.close_quiet(move held)
+            assert locks_refusal(path, LockRule { directory_means_held: true, wait_ms: 300 }) is .Some(.TimedOut { .. })
+        }
+        assert locks_refusal(path, LockRule { directory_means_held: true, wait_ms: 1000 }) is .None
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "a directory at the path means install.sh holds the lock" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("lock")?
+        std.sys.Fs.make_dir_all(path)?
+        assert locks_refusal(path, LockRule { directory_means_held: true, wait_ms: 100 }) is .Some(.TimedOut { .. })
+        assert locks_refusal(path, LockRule { directory_means_held: false, wait_ms: 100 }) is .Some(.NotAFile { .. })
+        assert std.sys.Fs.stat(path)?.kind is .Dir
+    }
+}
+
+test "a symlink at the lock path is refused" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.write_text("$t/target", "")?
+        std.sys.Fs.symlink("$t/target", "$t/lock")?
+        assert locks_refusal("$t/lock", LockRule { directory_means_held: true, wait_ms: 100 }) is .Some(.NotAFile { .. })
+    }
+}
+
+test "a cancel ends the wait" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("lock")?
+        std.sys.Fs.make_dir_all(path)?
+        let started = std.perf.now_ns()
+        scope {
+            let waiting = fork { locks_wait_silently(path) }
+            // `?` here would leave the linear task unconsumed.
+            let settled = try locks_let_it_wait()
+            std.tasks.Task.cancel(move waiting)
+            assert settled.is_ok()
+        }
+        assert std.perf.now_ns() - started < 2_000_000_000
+    }
+}
+
+priv fn locks_let_it_wait() needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(100))?
+}
+
+priv fn locks_wait_silently(path: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    provide { SilentReporter } {
+        let _ = locks_refusal(path, LockRule { directory_means_held: true, wait_ms: 30_000 })
+    }
+}
