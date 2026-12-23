@@ -1,5 +1,67 @@
 namespace installer
 
-pub fn self_update(_path: str, _repo: str, _env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
-    fail .Io { detail: "hemo self update is not in this build" }
+/// Replaces the installed hemo at `path` with the newest release of `repo`, when that is newer.
+/// Everything before the rename works in a private directory, so a failure or a cancel leaves
+/// the old binary as it was.
+pub fn self_update(path: str, repo: str, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let .Some(root) = tool_root(path) else { fail .Tool { cause: .NotInstalled { path: path.clone() } } }
+    install_check_repo(repo)?
+    // Also what keeps reply text out of the URLs and messages below: a version is digits and dots.
+    let version = install_check_version(install_latest(repo, env)?)?
+    if !is_newer(version, INSTALLER_VERSION) {
+        Reporter.emit(.Notice { line: "hemo $INSTALLER_VERSION is already the latest version" })
+        return
+    }
+    let work = update_scratch("$root/bin", ".hemo-update.")?
+    defer install_discard(work)
+    let fresh = update_fetch(work, repo, version, env)?
+    update_check(fresh, version, env)?
+    install_checkpoint()?
+    update_swap(fresh, path)?
+    Reporter.emit(.Notice { line: "Updated hemo $INSTALLER_VERSION to $version ($path)" })
+}
+
+/// The unpacked binary of `version`, from an archive that matched its digest.
+priv fn update_fetch(work: str, repo: str, version: str, env: [str]) -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    let host = install_host()?
+    let name = "hemo-${Host.asset(host)}.tar.gz"
+    Reporter.emit(.Notice { line: "Downloading hemo $version from $repo..." })
+    install_asset(Download { repo: repo.clone(), version: version.clone(), file: "SHA256SUMS.txt", dir: work.clone() }, env)?
+    install_asset(Download { repo: repo.clone(), version: version.clone(), file: name.clone(), dir: work.clone() }, env)?
+    let fd = install_open("$work/$name")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = install_matching_digest(fd, "$work/SHA256SUMS.txt", name, version, host)?
+    let dest = update_scratch(work, "new.")?
+    update_unpack(fd, name, dest)?
+    "$dest/hemo"
+}
+
+priv fn update_check(fresh: str, version: str, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { Error } {
+    try {
+        tool_make_runnable(fresh)?
+        if tool_version(fresh, env)? is .Some(v) && v == version { return }
+        fail ToolError.WrongVersion { expected: version.clone() }
+    } catch {
+        e => fail .Tool { cause: e },
+    }
+}
+
+priv fn update_swap(fresh: str, path: str) needs { std.sys.Fs } fails { Error } {
+    // A rename onto a deleted or replaced binary would succeed, and put hemo back.
+    if tool_root(path) is .None { fail .Tool { cause: .NotAFile { path: path.clone() } } }
+    try { std.sys.Fs.rename(fresh, path)? } catch {
+        e => fail .Io { detail: io_text(e) },
+    }
+}
+
+priv fn update_scratch(parent: str, prefix: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { create_private_dir(parent, prefix)? } catch {
+        TreeError.Io { detail } => fail .Io { detail: detail.clone() },
+    }
+}
+
+priv fn update_unpack(fd: std.os.Fd, name: str, dest: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    try { unpack_archive(fd, name, dest, UnpackLimits {})? } catch {
+        e => fail .Unpack { cause: e },
+    }
 }
