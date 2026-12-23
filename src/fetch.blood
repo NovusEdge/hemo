@@ -18,6 +18,16 @@ pub fn latest_tag(repo: str, env: [str]) -> str needs { std.sys.Process, std.sys
     fail .LatestUnresolved { repo: repo.clone(), detail: reply.stderr.trim().clone() }
 }
 
+/// The newest release versions, for the version question.
+pub fn release_versions(repo: str, env: [str]) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { FetchError } {
+    let api = "https://api.github.com/repos/$repo/releases?per_page=20"
+    let reply = fetch_curl(["-fsSL", "--connect-timeout", "30", "--max-time", "60"], api, env, .None)?
+    if exit_number(reply.status) == 0 {
+        if versions_from_api(std.bytes.of_str(reply.stdout)) is .Some(versions) { return versions }
+    }
+    fail .ListUnavailable { repo: repo.clone(), detail: reply.stderr.trim().clone() }
+}
+
 /// Writes `<dir>/<file>`, and curl's header dump to `<dir>/headers` for the progress total.
 pub fn download_asset(d: Download, env: [str]) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } fails { FetchError } {
     let file = "${d.dir}/${d.file}"

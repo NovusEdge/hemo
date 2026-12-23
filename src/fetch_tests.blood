@@ -128,3 +128,35 @@ test "a machine without curl gets its own error" {
         assert fetch_latest_refusal([]) is .Some(.CurlMissing)
     }
 }
+
+priv fn fetch_list_refusal(env: [str]) -> Option<FetchError> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Reporter } {
+    try {
+        let _ = release_versions("o/r", env)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "the version list is fetched with the hardened flags" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fetch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let env = fetch_fake_curl(t, "printf '[{\"tag_name\":\"v0.0.20\"}]'")?
+        assert release_versions("o/r", env)? == ["0.0.20"]
+        assert std.sys.Fs.read_text("$t/log")? == "-q --proto =https --tlsv1.2 --max-redirs 5 -fsSL --connect-timeout 30 --max-time 60 -- https://api.github.com/repos/o/r/releases?per_page=20 \n"
+    }
+}
+
+test "a list that cannot be fetched or read says so" {
+    provide { std.sys.Host, SilentReporter, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fetch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let refused = fetch_fake_curl(t, "echo 'curl: (22) returned error: 403' >&2; exit 22")?
+        assert fetch_list_refusal(refused) is .Some(.ListUnavailable { detail, .. }) && detail == "curl: (22) returned error: 403"
+        let unreadable = fetch_fake_curl(t, "printf '{}'")?
+        assert fetch_list_refusal(unreadable) is .Some(.ListUnavailable { detail, .. }) && detail == ""
+    }
+}

@@ -1,0 +1,47 @@
+namespace installer
+
+test "the default link of a complete toolchain names the installed version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/toolchains/v0.0.19", "o/r")?
+        std.sys.Fs.symlink("toolchains/v0.0.19", "$t/default")?
+        assert installed_version(t, "o/r") is .Some(version) && version == "0.0.19"
+        remove_protected_tree("$t/toolchains")?
+    }
+}
+
+test "a link that is not exactly toolchains/vX.Y.Z counts as nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        // Every target is a complete toolchain, so only the link text can refuse it.
+        for name in ["v0.0.19", "0.0.19", "v../x"] { publish_fill("$t/toolchains/$name", "o/r")? }
+        assert installed_version(t, "o/r") is .None
+        for target in ["$t/toolchains/v0.0.19", "toolchains/v0.0.19/", "toolchains/0.0.19", "toolchains/v../x"] {
+            std.sys.Fs.symlink(target, "$t/default")?
+            assert installed_version(t, "o/r") is .None
+            std.sys.Fs.remove("$t/default")?
+        }
+        publish_fill("$t/default", "o/r")?
+        assert installed_version(t, "o/r") is .None
+        remove_protected_tree("$t/default")?
+        remove_protected_tree("$t/toolchains")?
+    }
+}
+
+test "an incomplete toolchain and one from another repository count as nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("installed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        publish_fill("$t/toolchains/v0.0.19", "o/r")?
+        std.sys.Fs.symlink("toolchains/v0.0.19", "$t/default")?
+        assert installed_version(t, "o/other") is .None
+        std.sys.Fs.remove("$t/toolchains/v0.0.19/blood")?
+        assert installed_version(t, "o/r") is .None
+        remove_protected_tree("$t/toolchains")?
+    }
+}

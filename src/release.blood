@@ -116,3 +116,24 @@ pub fn tag_from_redirect(url: str) -> Option<str> {
 pub fn tag_from_api(body: [u8]) -> Option<str> {
     try { std.json.Cursor.new(body).opt_str("tag_name")? } catch { std.json.Bad { .. } => .None }
 }
+
+/// The release versions in a releases-list reply, in its order. Pre-releases and tags that are
+/// not `vX.Y.Z` or `X.Y.Z` are left out; `.None` when the body is not such a list.
+pub fn versions_from_api(body: [u8]) -> Option<Vec<str>> {
+    let versions: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(body)
+        while list.next_elem()? is .Some(release) {
+            if release.bool_or("prerelease", false)? || release.bool_or("draft", false)? { continue }
+            let tag = release.opt_str("tag_name")? ?? ""
+            if release_version_of(tag) is .Some(version) { versions.push(version) }
+        }
+        .Some(versions)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn release_version_of(tag: str) -> Option<str> {
+    try { .Some(check_version(tag)?) } catch { ReleaseError.BadVersion { .. } | ReleaseError.BadRepo { .. } | ReleaseError.UnsupportedHost { .. } => .None }
+}
