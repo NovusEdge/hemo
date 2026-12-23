@@ -1,0 +1,297 @@
+namespace installer
+
+priv struct UnpackEntry { header: tar.Header, body: Vec<u8> }
+
+priv fn unpack_file(path: str, body: str, mode: u32) -> UnpackEntry {
+    let header = tar.Header.file(path, body.len())
+    header.mode = mode
+    UnpackEntry { header, body: std.bytes.of_str(body) }
+}
+
+priv fn unpack_other(move header: tar.Header) -> UnpackEntry { UnpackEntry { header, body: [] } }
+
+priv fn unpack_targz(entries: [UnpackEntry]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for e in entries { w.write_entry(e.header, e.body.view_of(), mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+/// Unpacks `bytes` into `<t>/out` and answers the error text, or "" on success.
+priv fn unpack_result(t: str, bytes: Vec<u8>, limits: UnpackLimits) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("$t/a.tar.gz", bytes)?
+    std.sys.Fs.make_dir_all("$t/out")?
+    let fd = std.sys.Fs.open("$t/a.tar.gz", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { unpack_archive(fd, "a.tar.gz", "$t/out", limits)?; "" } catch { e => message(.Unpack(e)) }
+}
+
+test "each hostile entry is refused with its own message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let entry_text = "archive contains unsafe non-regular entry (only files and directories are permitted)"
+        let cases: Vec<(UnpackEntry, str)> = [
+            (unpack_file("../x", "x", 0o644), "archive contains unsafe parent traversal path"),
+            (unpack_file("/x", "x", 0o644), "archive contains unsafe absolute path"),
+            (unpack_file("C:x", "x", 0o644), "archive contains unsafe drive-qualified path"),
+            (unpack_other(tar.Header.symlink("in-root", "blood")), entry_text.clone()),
+            (unpack_other(tar.Header.symlink("abs", "/bin/sh")), entry_text.clone()),
+            (unpack_other(tar.Header.hardlink("hard", "first")), entry_text.clone()),
+        ]
+        for (hostile, want) in move cases {
+            let dir = std.r#test.TempDir.with_prefix("unpack")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let bytes = unpack_targz([unpack_file("first", "1", 0o644), hostile])?
+            assert unpack_result(dir.path(), bytes, UnpackLimits {})? == want
+        }
+    }
+}
+
+test "duplicates, garbage and truncation are a damaged archive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let whole = unpack_targz([unpack_file("a", "1", 0o644)])?
+        let cut = whole.slice(0, whole.len() - 12)
+        let twice = unpack_targz([unpack_file("a", "1", 0o644), unpack_file("a", "2", 0o644)])?
+        for bytes in [twice, std.bytes.of_str("not-a-gzip-stream"), cut] {
+            let dir = std.r#test.TempDir.with_prefix("unpack")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert unpack_result(dir.path(), bytes, UnpackLimits {})? == "failed to unpack archive: a.tar.gz"
+        }
+    }
+}
+
+test "modes lose their special bits and times keep their nanoseconds" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let file = unpack_file("ro/f", "x", 0o4755)
+        file.header.mtime = 1_700_000_000
+        file.header.mtime_nsec = 123_456_789
+        let ro = tar.Header.dir("ro")
+        ro.mode = 0o555
+        ro.mtime = 1_600_000_000
+        ro.mtime_nsec = 5
+        assert unpack_result(t, unpack_targz([unpack_other(ro), file])?, UnpackLimits {})? == ""
+        let f = std.sys.Fs.stat("$t/out/ro/f")?
+        let d = std.sys.Fs.stat("$t/out/ro")?
+        assert (f.mode & 0o7777) == 0o755 && f.modified.ns == 1_700_000_000_123_456_789
+        assert (d.mode & 0o7777) == 0o555 && d.modified.ns == 1_600_000_000_000_000_005
+        remove_protected_tree("$t/out")?
+    }
+}
+
+test "a directory with no permissions can still be cleaned up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let shut = tar.Header.dir("shut")
+        shut.mode = 0
+        assert unpack_result(t, unpack_targz([unpack_other(shut)])?, UnpackLimits {})? == ""
+        remove_protected_tree("$t/out")?
+        assert !std.sys.Fs.exists("$t/out")?
+    }
+}
+
+test "the size and entry limits stop the unpack" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let big = unpack_targz([unpack_file("a", std.text.repeat("x", 100_000), 0o644)])?
+        assert unpack_result(dir.path(), big, UnpackLimits { unpacked: 50_000 })? == "failed to unpack archive: a.tar.gz"
+        let other = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let many = unpack_targz([unpack_file("a", "", 0o644), unpack_file("b", "", 0o644), unpack_file("c", "", 0o644)])?
+        assert unpack_result(other.path(), many, UnpackLimits { entries: 2 })?.contains("more than 100000 entries")
+    }
+}
+
+test "a stage needs a regular blood and gets its execute bits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let first = try { prepare_stage(t, "a.tar.gz")?; "" } catch { e => message(.Unpack(e)) }
+        assert first == "a.tar.gz did not unpack a regular blood executable"
+        std.sys.write_text("$t/blood", "x")?
+        std.sys.write_text("$t/blood-dev", "x")?
+        let second = try { prepare_stage(t, "a.tar.gz")?; "" } catch { e => message(.Unpack(e)) }
+        assert second == "a.tar.gz did not unpack a complete toolchain (blood + std-store/sysroot.k2)"
+        std.sys.Fs.make_dir_all("$t/std-store")?
+        std.sys.write_text("$t/std-store/sysroot.k2", "k2")?
+        prepare_stage(t, "a.tar.gz")?
+        assert is_executable_file("$t/blood") && is_executable_file("$t/blood-dev")
+    }
+}
+
+/// The writer cannot name a device or fifo, so the typeflag is patched and the checksum redone.
+priv fn unpack_with_flag(flag: u8) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    w.write_entry(tar.Header.file("node", 0), b"", mut out)?
+    w.finish(mut out)?
+    out[156] = flag
+    for i in 148..156u64 { out[i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512u64 { sum += out[i].to_u64() }
+    for i in 0..6u64 {
+        out[153 - i] = '0' + (sum % 8).to_u8()
+        sum /= 8
+    }
+    out[154] = 0
+    std.compress.gzip.compress(out.view_of())
+}
+
+test "devices and fifos are refused as non-regular entries" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let flags: Vec<u8> = ['3', '4', '6']
+        for flag in flags {
+            let dir = std.r#test.TempDir.with_prefix("unpack")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert unpack_result(dir.path(), unpack_with_flag(flag)?, UnpackLimits {})?
+                == "archive contains unsafe non-regular entry (only files and directories are permitted)"
+        }
+    }
+}
+
+test "a refused path writes nothing outside the destination" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        for path in ["../escaped", "a/../../escaped", "$t/escaped"] {
+            let bytes = unpack_targz([unpack_file(path, "x", 0o644)])?
+            assert unpack_result(t, bytes, UnpackLimits {})?.starts_with("archive contains unsafe")
+            assert !std.sys.Fs.exists("$t/escaped")?
+        }
+    }
+}
+
+test "a tar stream without its end marker is a damaged archive" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out: Vec<u8> = []
+        let w = tar.Writer.with_options(tar.Options.raw())
+        w.write_entry(tar.Header.file("a", 1), b"x", mut out)?
+        let bytes = std.compress.gzip.compress(out.view_of())
+        assert unpack_result(dir.path(), bytes, UnpackLimits {})? == "failed to unpack archive: a.tar.gz"
+    }
+}
+
+test "the limits default to 1 GiB and 100,000 entries and admit exactly the limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let limits = UnpackLimits {}
+        assert limits.unpacked == 1_073_741_824 && limits.entries == 100_000
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let two = unpack_targz([unpack_file("a", "", 0o644), unpack_file("b", "", 0o644)])?
+        assert unpack_result(dir.path(), two, UnpackLimits { entries: 2 })? == ""
+    }
+}
+
+test "a child listed before its read-only parents still gets every directory mode" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let inner = tar.Header.dir("p/q")
+        inner.mode = 0o7555
+        let outer = tar.Header.dir("p")
+        outer.mode = 0o500
+        let bytes = unpack_targz([unpack_other(inner), unpack_file("p/q/f", "x", 0o644), unpack_other(outer)])?
+        assert unpack_result(t, bytes, UnpackLimits {})? == ""
+        assert (std.sys.Fs.stat("$t/out/p")?.mode & 0o7777) == 0o500
+        assert (std.sys.Fs.stat("$t/out/p/q")?.mode & 0o7777) == 0o555
+        remove_protected_tree("$t/out")?
+    }
+}
+
+test "a modification time too large to store does not stop the unpack" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let file = unpack_file("f", "x", 0o644)
+        file.header.mtime = 9_223_372_036_854_775_807
+        assert unpack_result(t, unpack_targz([file])?, UnpackLimits {})? == ""
+    }
+}
+
+test "a file and a directory with one name are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bytes = unpack_targz([unpack_file("a", "1", 0o644), unpack_file("a/b", "2", 0o644)])?
+        assert unpack_result(dir.path(), bytes, UnpackLimits {})? == "failed to unpack archive: a.tar.gz"
+    }
+}
+
+test "a symlink named blood is not accepted as the executable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        std.sys.Fs.symlink("/bin/sh", "$t/blood")?
+        let text = try { prepare_stage(t, "a.tar.gz")?; "" } catch { e => message(.Unpack(e)) }
+        assert text == "a.tar.gz did not unpack a regular blood executable"
+    }
+}
+
+test "parents no entry names count against the entry limit, each object once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let deep = unpack_targz([unpack_file("a/b/c/f", "", 0o644)])?
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        assert unpack_result(t, deep, UnpackLimits { entries: 3 })?.contains("more than 100000 entries")
+        assert std.sys.Fs.exists("$t/out/a/b/c")? && !std.sys.Fs.exists("$t/out/a/b/c/f")?
+
+        let other = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let named_later = unpack_targz([unpack_file("a/b/c/f", "", 0o644), unpack_other(tar.Header.dir("a/b"))])?
+        assert unpack_result(other.path(), named_later, UnpackLimits { entries: 4 })? == ""
+    }
+}
+
+priv fn unpack_many_files(count: u64) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options.raw())
+    for i in 0..count { w.write_entry(tar.Header.file("f$i", 0), b"", mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out.view_of())
+}
+
+/// Writes the unpack's outcome to `<t>/outcome`, since a cancelled task hands nothing back.
+priv fn unpack_record(t: str, bytes: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = try {
+        let outcome = unpack_result(t, bytes, UnpackLimits {})?
+        std.sys.write_text("$t/outcome", outcome)?
+    }
+}
+
+/// Infallible: a linear task handle is live across the call.
+priv fn unpack_wait_for(path: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..10_000u64 {
+        let found = try { std.sys.Fs.exists(path)? }
+        if found is .Ok(true) { return }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+}
+
+test "a cancel stops an unpack part-way" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = dir.path().clone()
+        let bytes = unpack_many_files(20_000)?
+        scope {
+            let job = fork { unpack_record(t, bytes) }
+            unpack_wait_for("$t/out/f0")
+            std.tasks.Task.cancel(move job)
+        }
+        assert std.sys.Fs.read_text("$t/outcome")? == "cancelled"
+        assert std.sys.Fs.exists("$t/out/f0")? && !std.sys.Fs.exists("$t/out/f19999")?
+    }
+}

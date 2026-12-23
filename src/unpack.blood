@@ -1,0 +1,317 @@
+namespace installer
+
+priv const UNPACK_CHUNK: u64 = 65_536
+
+/// Most the gzip decoder appends per call before the tar reader has to drain it.
+priv const UNPACK_STEP_OUT: u64 = 1_048_576
+
+/// Whole seconds beyond this overflow the nanosecond timestamp, which would trap.
+priv const UNPACK_MAX_SECONDS: i64 = 9_223_372_035
+
+@derive(Copy)
+pub struct UnpackLimits {
+    /// Bytes of decompressed tar stream, headers and padding included.
+    pub unpacked: u64 = 1_073_741_824
+    /// Files and directories created, parents no entry names included.
+    pub entries: u64 = 100_000
+}
+
+/// Unpacks the gzipped tar open as `fd` into `dest`, which exists and is empty. No link or
+/// special file is ever created, so no entry can lead a later one outside `dest`.
+pub fn unpack_archive(fd: std.os.Fd, name: str, dest: str, limits: UnpackLimits) needs { std.sys.Fs, std.tasks.Tasks } fails { UnpackError } {
+    let x = Unpacker { dest: dest.clone(), name: name.clone(), max_entries: limits.entries }
+    defer Unpacker.dispose(move x)
+    unpack_feed(fd, limits.unpacked, mut x)?
+    unpack_finish_dirs(mut x.dirs)?
+}
+
+/// Execute bits, then completeness (install.sh:454-459).
+pub fn prepare_stage(stage: str, name: str) needs { std.sys.Fs } fails { UnpackError } {
+    if !unpack_make_executable("$stage/blood")? { fail UnpackError.NoBlood { name: name.clone() } }
+    let _ = unpack_make_executable("$stage/blood-dev")?
+    if !is_complete_toolchain(stage) { fail UnpackError.Incomplete { name: name.clone() } }
+}
+
+/// False unless `path` is a regular file; a symlink to one does not count.
+priv fn unpack_make_executable(path: str) -> bool needs { std.sys.Fs } fails { UnpackError } {
+    let .Some(mode) = unpack_regular_mode(path)? else { return false }
+    try {
+        set_path_mode(path, (mode & 0o777) | 0o111)?
+    } catch {
+        TreeError.Io { detail } => fail UnpackError.Io { detail: detail.clone() },
+    }
+    true
+}
+
+priv fn unpack_regular_mode(path: str) -> Option<u32> needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        if !(stat.kind is .File) { return .None }
+        .Some(stat.mode.to_u32())
+    } catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail UnpackError.Io { detail: io_text(e) }
+        },
+    }
+}
+
+/// Applied once every entry is written: a read-only directory would refuse its own children.
+priv struct UnpackPendingDir {
+    path: str
+    mode: u32
+    mtime: std.sys.FileTime
+}
+
+priv struct Unpacker {
+    dest: str
+    name: str
+    max_entries: u64
+    created: u64 = 0
+    /// The file of the current entry, if it is a regular file.
+    file: Option<std.os.Fd> = .None
+    mode: u32 = 0
+    mtime: std.sys.FileTime = .Omit
+    dirs: Vec<UnpackPendingDir> = []
+}
+
+/// The fd is linear, so every exit has to take the struct apart.
+priv fn Unpacker.dispose(move x: Unpacker) needs { std.sys.Fs } {
+    let Unpacker { dest: _, name: _, max_entries: _, created: _, file, mode: _, mtime: _, dirs: _ } = move x
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Reads by offset: `fd` has already been read to the end for its digest.
+priv fn unpack_feed(fd: std.os.Fd, max_unpacked: u64, mut x: Unpacker) needs { std.sys.Fs, std.tasks.Tasks } fails { UnpackError } {
+    let gz = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_unpacked })
+    let r = tar.Reader.with_options(tar.Options.extract())
+    let chunk = std.bytes.Bytes.with_capacity(UNPACK_CHUNK)
+    let out: Vec<u8> = Vec.with_capacity(UNPACK_STEP_OUT)
+    let at: u64 = 0
+    loop {
+        unpack_checkpoint()?
+        chunk.clear()
+        let n = unpack_read(fd, at, mut chunk)?
+        if n == 0 { break }
+        at += n
+        let produced = unpack_inflate(mut gz, chunk.view_of(), mut out, x.name)?
+        r.push(out.view_of())
+        unpack_drain(mut r, mut x)?
+        while produced > 0 {
+            out.clear()
+            produced = unpack_inflate(mut gz, b"", mut out, x.name)?
+            r.push(out.view_of())
+            unpack_drain(mut r, mut x)?
+        }
+        out.clear()
+    }
+    unpack_inflate_end(mut gz, mut out, x.name)?
+    r.push(out.view_of())
+    unpack_drain(mut r, mut x)?
+    unpack_tar_end(mut r, x.name)?
+}
+
+priv fn unpack_checkpoint() needs { std.tasks.Tasks } fails { UnpackError } {
+    try {
+        std.tasks.sleep(std.time.millis(0))?
+    } catch {
+        std.tasks.Cancelled { .. } => fail UnpackError.Cancelled,
+    }
+}
+
+priv fn unpack_read(fd: std.os.Fd, at: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.Fs.read_at(fd, at, UNPACK_CHUNK, mut into)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
+
+/// Answers the bytes appended to `out`.
+priv fn unpack_inflate(mut gz: std.compress.gzip.Decoder, input: [u8], mut out: Vec<u8>, name: str) -> u64 fails { UnpackError } {
+    try {
+        let (_, produced) = gz.push_bounded(input, UNPACK_STEP_OUT, mut out)?
+        produced
+    } catch {
+        e => fail UnpackError.Damaged { name: name.clone() },
+    }
+}
+
+priv fn unpack_inflate_end(mut gz: std.compress.gzip.Decoder, mut out: Vec<u8>, name: str) fails { UnpackError } {
+    try {
+        let _ = gz.finish(mut out)?
+    } catch {
+        e => fail UnpackError.Damaged { name: name.clone() },
+    }
+}
+
+priv fn unpack_next(mut r: tar.Reader, name: str) -> tar.Step fails { UnpackError } {
+    try {
+        r.next()?
+    } catch {
+        e => fail unpack_tar_error(e, name),
+    }
+}
+
+priv fn unpack_tar_end(mut r: tar.Reader, name: str) fails { UnpackError } {
+    try {
+        r.expect_end()?
+    } catch {
+        e => fail unpack_tar_error(e, name),
+    }
+}
+
+priv fn unpack_tar_error(e: tar.Error, name: str) -> UnpackError {
+    match e {
+        .PathRejected { fault, .. } => match fault {
+            .Absolute => .UnsafeAbsolute,
+            .DrivePrefix => .UnsafeDrive,
+            .ParentEscape => .UnsafeParent,
+            _ => .Damaged { name: name.clone() },
+        },
+        .LinkRejected { .. } | .UnsupportedType { .. } => .UnsafeEntry,
+        _ => .Damaged { name: name.clone() },
+    }
+}
+
+priv fn unpack_drain(mut r: tar.Reader, mut x: Unpacker) needs { std.sys.Fs, std.tasks.Tasks } fails { UnpackError } {
+    loop {
+        match unpack_next(mut r, x.name)? {
+            .Entry(h) => {
+                // One compressed chunk can hold thousands of entries.
+                unpack_checkpoint()?
+                unpack_begin(mut x, h)?
+            }
+            .Data { at, len } => unpack_write(mut x, r.buffer()[at..at + len])?,
+            .EntryEnd => unpack_end_entry(mut x)?,
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+priv fn unpack_begin(mut x: Unpacker, h: tar.Header) needs { std.sys.Fs } fails { UnpackError } {
+    let path = std.path.join(x.dest, h.path)
+    match h.kind {
+        .Regular => {
+            // An archive may list a file before its directory.
+            unpack_make_dirs(mut x, std.path.parent(path) ?? x.dest.clone())?
+            unpack_count(mut x)?
+            let previous = std.mem.replace(mut x.file, .Some(unpack_create(path)?))
+            match move previous {
+                .Some(stale) => std.sys.Fs.close_quiet(move stale),
+                .None => (),
+            }
+            x.mode = h.mode & 0o777
+            x.mtime = unpack_time(h)
+        }
+        .Directory => {
+            unpack_make_dirs(mut x, path)?
+            // Owner read and execute stay, so the tree can still be listed and removed.
+            x.dirs.push(UnpackPendingDir { path: path.clone(), mode: (h.mode & 0o777) | 0o500, mtime: unpack_time(h) })
+        }
+        _ => fail UnpackError.UnsafeEntry,
+    }
+}
+
+/// A time that does not fit is left as written rather than trusted.
+priv fn unpack_time(h: tar.Header) -> std.sys.FileTime {
+    if h.mtime > UNPACK_MAX_SECONDS || h.mtime < -UNPACK_MAX_SECONDS { return .Omit }
+    let ns = h.mtime * 1_000_000_000 + h.mtime_nsec.to_i64()
+    .At { value: std.time.Timestamp { ns } }
+}
+
+/// Called before each file or directory is created, so none is made past the limit.
+priv fn unpack_count(mut x: Unpacker) fails { UnpackError } {
+    x.created += 1
+    if x.created > x.max_entries { fail UnpackError.TooManyEntries { name: x.name.clone() } }
+}
+
+/// `make_dir_all` would not say how many directories it made, and each one counts.
+priv fn unpack_make_dirs(mut x: Unpacker, path: str) needs { std.sys.Fs } fails { UnpackError } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !unpack_exists(at)? {
+        let above = std.path.parent(at) ?? x.dest.clone()
+        missing.push(std.mem.replace(mut at, move above))
+    }
+    for i in 0..missing.len() {
+        unpack_count(mut x)?
+        unpack_make_dir(missing[missing.len() - 1 - i])?
+    }
+}
+
+priv fn unpack_exists(path: str) -> bool needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
+
+priv fn unpack_make_dir(path: str) needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 0o755)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
+
+priv fn unpack_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.Fs.open(path, .CreateNew)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
+
+priv fn unpack_write(mut x: Unpacker, data: [u8]) needs { std.sys.Fs } fails { UnpackError } {
+    if x.file is .Some(fd) {
+        try {
+            std.sys.Fs.write_all(fd, data)?
+        } catch {
+            e => fail UnpackError.Io { detail: io_text(e) },
+        }
+    }
+}
+
+priv fn unpack_end_entry(mut x: Unpacker) needs { std.sys.Fs } fails { UnpackError } {
+    let finished = std.mem.replace(mut x.file, .None)
+    match move finished {
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            unpack_set_metadata(fd, x.mode, x.mtime)?
+        }
+        .None => (),
+    }
+}
+
+priv fn unpack_set_metadata(fd: std.os.Fd, mode: u32, mtime: std.sys.FileTime) needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.set_file_mode(fd, mode)?
+        std.sys.Fs.set_times_fd(fd, .Omit, mtime)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
+
+/// Longest path first puts every child before its parent, whatever order the archive used.
+priv fn unpack_finish_dirs(mut dirs: Vec<UnpackPendingDir>) needs { std.sys.Fs } fails { UnpackError } {
+    dirs.sort_by_key({ d => d.path.len() })
+    for i in 0..dirs.len() {
+        let dir = dirs[dirs.len() - 1 - i]
+        let fd = unpack_open_dir(dir.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        unpack_set_metadata(fd, dir.mode, dir.mtime)?
+    }
+}
+
+priv fn unpack_open_dir(path: str) -> std.os.Fd needs { std.sys.Fs } fails { UnpackError } {
+    try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail UnpackError.Io { detail: io_text(e) },
+    }
+}
