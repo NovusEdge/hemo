@@ -1,5 +1,7 @@
 # hemo
 
+[![BloodPkg](https://bloodpkg.org/badge/novusedge/hemo.svg)](https://bloodpkg.org/pkg/novusedge/hemo/)
+
 An unofficial terminal installer for the [Blood](https://github.com/anomalyco/blood) toolchain, written in Blood. It is not affiliated with the Blood project.
 
 ![hemo installing Blood 0.0.21: the options summary, the menu, the install steps and the result](docs/demo.gif)
